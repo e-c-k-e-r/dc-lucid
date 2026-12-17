@@ -24,6 +24,27 @@ AGPL-3.0 (`LICENSE`).
 - The loader (`src/loader/`): the disc's program. It puts the stub it carries in place and starts it, so a disc of the loader and any data
   (`/cd`) is booted once and every program after it comes over the cable.
 
+- The library (`include/lucid/lucid.h`, `src/console/lucid.c`, `liblucid.a`): lucid in a KallistiOS program the stub runs. The serial port
+  is the program's then (interrupts fill and empty rings, so nothing waits on its 16-byte FIFO), a thread owns the link, and dcload's
+  transport is replaced, so KallistiOS's `/pc`, console output and GDB stub go over it without holding the program: output is queued, a
+  file request waits on a semaphore while the link carries it. It adds the console's lines (`lucid_console_read` / `_write`), a
+  screenshot of what is displayed (from the display's registers: its address, size, depth and fields), and the PC's requests: stop so
+  another program can run (`lucid_on_exit`, called from `lucid_poll` in the program's thread), reboot. A program that never calls
+  `lucid_init` still has all of the stub's.
+
+```c
+#include <lucid/lucid.h>
+
+lucid_init( "my program" );          // early in main
+lucid_on_exit( stopTheMainLoop );    // (else the PC's push ends it for it)
+for ( ;; ) {
+	lucid_poll();
+	char line[256];
+	if ( lucid_console_read( line, sizeof( line ) ) ) { /* a command */ }
+	...
+}
+```
+
 dcload's interface is kept: KallistiOS programs find `/pc`, their console output and GDB through it whether it is answered by lucid's loader
 on the console or by a program's own lucid library.
 
@@ -54,7 +75,8 @@ The console's (KallistiOS's toolchain, its `environ.sh` sourced):
 
 The code style is in `.clang-format` (tabs, `f( x )`, attached braces).
 
-The console's side (the stub, the loader, and `lucid-hello`, a KallistiOS program that knows nothing of lucid):
+The console's side (the stub, the loader, `liblucid.a`, and three programs to try: `lucid-hello` knows nothing of lucid, `lucid-program`
+uses the library, `lucid-gdb` waits for GDB; `cmake --install build_dc` puts the library and its header in KallistiOS's addons):
 
     cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN -DLUCID_BAUD=781250 && cmake --build build_dc
     $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # (the disc: the loader and /cd)

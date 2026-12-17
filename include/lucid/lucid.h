@@ -1,0 +1,31 @@
+// lucid in a KallistiOS program run by lucid's stub: the serial port with its interrupts, a thread for the link, and dcload's transport, so
+// KallistiOS's /pc, console output and GDB stub go over it without blocking the program. Its console's lines, a screenshot of what is
+// displayed, and the PC's requests to stop (to take another program) or reboot, all while it runs
+#pragma once
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// from main, early: 0 when the link is up (the PC answers later; nothing waits for it). `name` is what the PC is told
+int lucid_init( const char* name );
+// (at exit by itself: the port and dcload's transport given back to the stub)
+void lucid_shutdown( void );
+// whether the PC is there
+int lucid_connected( void );
+
+// a whole line from the PC's console (no newline), or 0; and text for it
+size_t lucid_console_read( char* line, size_t size );
+void lucid_console_write( const char* text, size_t size );
+
+// what to do when the PC asks the program to stop so another can run: the handler is called from lucid_poll(), in the program's thread,
+// and should end the program (return from main or exit()). With none, the program is ended for it (exit from lucid's thread)
+void lucid_on_exit( void ( *handler )( void ) );
+// once a frame (or so): what was asked of the program, in its thread
+void lucid_poll( void );
+
+#ifdef __cplusplus
+}
+#endif
