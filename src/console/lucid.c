@@ -66,6 +66,7 @@ static kthread_t* thread = NULL;
 static char programName[32];
 static void ( *exitHandler )( void ) = NULL;
 static volatile int exitAsked = 0, shotAsked = 0, breakAsked = 0, gdbSeen = 0;
+static volatile uint32_t gdbGone = 0; // (how often the debugger went away)
 static volatile uint32_t lastNow = 0;
 
 // the port's interrupts: what came into the receive ring, the transmit ring into the FIFO (its interrupt only while there is some)
@@ -131,10 +132,12 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 			for ( size_t i = 0; i < size; ++i ) ringPush( &consoleIn, data[i] );
 			break;
 		case LUCID_CHANNEL_GDB:
+			if ( size == 0 ) { ++gdbGone; break; }
 			if ( ringFree( &gdbIn ) < size ) return 1;
 			for ( size_t i = 0; i < size; ++i ) ringPush( &gdbIn, data[i] );
-			// (0x03 alone while the program runs: GDB wants it stopped, by the link thread once its turn is over, if GDB's stub is there)
-			if ( !polled && size == 1 && data[0] == 0x03 && gdbSeen ) breakAsked = 1;
+			// (a packet or 0x03 while the program runs: GDB wants it stopped, by the link thread once its turn is over, if GDB's stub is there;
+			// a lone ack is not one)
+			if ( !polled && gdbSeen && ( memchr( data, '$', size ) || memchr( data, 0x03, size ) ) ) breakAsked = 1;
 			break;
 		case LUCID_CHANNEL_FILE: {
 			if ( file.state != 2 ) break;
@@ -316,7 +319,9 @@ static int gdbPacket( const uint8_t* in, size_t inSize, uint8_t* out, size_t out
 	}
 	size_t n = 0;
 	if ( out && outSize ) {
-		while ( !ringUsed( &gdbIn ) ) { drainFifo(); service( polledNow() ); }
+		// (until the debugger says something, or goes away: none then)
+		const uint32_t gone = gdbGone;
+		while ( !ringUsed( &gdbIn ) && gdbGone == gone ) { drainFifo(); service( polledNow() ); }
 		n = ringRead( &gdbIn, out, outSize );
 	} else {
 		// (what was given, sent before the program goes on)

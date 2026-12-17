@@ -6,8 +6,9 @@
 // - file: dcload's syscalls, as requests from the console and replies from the PC
 // - upload: a program, as records written where they say, then run
 // - shot: a header, then the pixels
-// - GDB: the remote protocol's bytes as they are, both ways (KallistiOS's stub frames and acknowledges its own packets; 0x03 alone from the
-//   PC while the program runs: stop it)
+// - GDB: the remote protocol's bytes as they are, both ways (KallistiOS's stub frames and acknowledges its own packets). From the PC while
+//   a program runs, a packet or 0x03 stops it; an empty message says the debugger went away (a wait for its bytes ends with none, or the
+//   stub would wait for ever after a detach)
 #pragma once
 
 #include <stdint.h>

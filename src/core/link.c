@@ -95,7 +95,9 @@ static void onHello( lucid_link* link, uint8_t flags, const uint8_t* p, size_t s
 }
 
 // (within what was sent: it moves the window; the same again in an ack of its own, with frames out: the peer has a gap, one was lost. The ack
-// a DATA frame carries is not counted: a peer sending while ours are on their way repeats it)
+// a DATA frame carries is not counted: a peer sending while ours are on their way repeats it. But data from a peer that still has not got
+// what went out half a timeout ago: it is listening now, it may not be later (a stub reads its port only while a program calls it), so
+// it is sent again now)
 static void onAck( lucid_link* link, uint16_t ack, int pure, uint32_t now ) {
 	if ( after16( ack, link->tx_base ) && !after16( ack, link->tx_next ) ) {
 		link->tx_base = ack;
@@ -103,6 +105,9 @@ static void onAck( lucid_link* link, uint16_t ack, int pure, uint32_t now ) {
 		link->sent_at = now; // (the rest are given their time again)
 		if ( link->recovering && !after16( link->recover, ack ) ) link->recovering = 0;
 	} else if ( pure && !link->recovering && ack == link->tx_base && link->tx_next != link->tx_base && ++link->duplicates >= DUPLICATES_RESEND ) {
+		++link->fastResends;
+		resendWindow( link, now );
+	} else if ( !pure && ack == link->tx_base && link->tx_next != link->tx_base && reached( now, link->sent_at + link->rto / 2 ) ) {
 		++link->fastResends;
 		resendWindow( link, now );
 	}

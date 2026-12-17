@@ -359,6 +359,8 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 			clients[id] = std::move( c );
 		} break;
 		case Event::ClientGone: {
+			// (the debugger gone: an empty message on its channel, after its last bytes)
+			if ( auto it = clients.find( e.client ); it != clients.end() && it->second->endpoint == Endpoint::Gdb && lucid_link_ready( &link ) ) queue( LUCID_CHANNEL_GDB, {} );
 			if ( push && push->client == e.client ) push->client = 0;
 			if ( shotClient == e.client ) shotClient = 0;
 			if ( pingClient == e.client ) pingClient = 0;

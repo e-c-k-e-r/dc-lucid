@@ -160,9 +160,9 @@ static struct {
 	size_t sinkSize, got;
 } reply;
 
-// GDB's bytes from the PC, until the stub reads them
+// GDB's bytes from the PC, until the stub reads them; how often the debugger went away
 static uint8_t gdbIn[2048];
-static uint32_t gdbHead = 0, gdbTail = 0;
+static uint32_t gdbHead = 0, gdbTail = 0, gdbGone = 0;
 
 // an upload in progress
 static struct {
@@ -236,6 +236,7 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 	switch ( channel ) {
 		case LUCID_CHANNEL_UPLOAD: onUpload( data, size ); break;
 		case LUCID_CHANNEL_GDB:
+			if ( size == 0 ) { ++gdbGone; break; }
 			for ( size_t i = 0; i < size; ++i ) {
 				const uint32_t next = ( gdbHead + 1 ) % sizeof( gdbIn );
 				if ( next == gdbTail ) return 1; // (no room: it comes again)
@@ -337,7 +338,9 @@ int lucid_syscall( int command, void* p1, void* p2, void* p3 ) {
 			if ( handle == 1 || handle == 2 ) {
 				// (output: on the log, not waited for)
 				if ( sendMessage( LUCID_CHANNEL_LOG, NULL, 0, p2, (size_t) p3, 200 ) != 0 ) return (int) (size_t) p3;
-				for ( int i = 0; i < 8; ++i ) service(); // (an ack or two, while here)
+				// (listening until it is acknowledged, a little while: the PC's own frames come with the ack, and the port is not read again
+				// until the program next calls)
+				UNTIL( lucid_link_idle( &channelLink ), 20 );
 				return (int) (size_t) p3;
 			}
 			put32( args, (uint32_t) handle );
@@ -414,7 +417,9 @@ int lucid_syscall( int command, void* p1, void* p2, void* p3 ) {
 			const size_t in = (size_t) p2 >> 16, out = (size_t) p2 & 0xFFFF;
 			if ( in && sendMessage( LUCID_CHANNEL_GDB, NULL, 0, p1, in, 0 ) != 0 ) return -1;
 			if ( !p3 || !out ) return 0;
-			UNTIL( gdbHead != gdbTail, 0 );
+			// (until the debugger says something, or goes away: none then)
+			const uint32_t gone = gdbGone;
+			UNTIL( gdbHead != gdbTail || gdbGone != gone, 0 );
 			size_t n = 0;
 			while ( n < out && gdbTail != gdbHead ) {
 				( (uint8_t*) p3 )[n++] = gdbIn[gdbTail];
