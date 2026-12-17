@@ -59,6 +59,8 @@ The console's side (the stub, the loader, and `lucid-hello`, a KallistiOS progra
     cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN -DLUCID_BAUD=781250 && cmake --build build_dc
     $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # (the disc: the loader and /cd)
 
+`lucid-gdb` stops in KallistiOS's GDB stub (`gdb_init`) until GDB attaches: `sh-elf-gdb build_dc/lucid-gdb.elf -ex "target remote :7772"`.
+
 In Flycast, the serial port as a pty: `flycast -config config:Debug.SerialConsoleEnabled=yes,config:Debug.SerialPTY=yes lucid.cdi` says
 where the pty is (`Pseudoterminal is at /dev/pts/N`), which is what `lucid serve` is given.
 

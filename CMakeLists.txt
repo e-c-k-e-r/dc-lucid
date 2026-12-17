@@ -49,6 +49,9 @@ if ( LUCID_CONSOLE )
 	# (a KallistiOS program that knows nothing of lucid, for the stub to run)
 	add_executable( lucid-hello tests/console/hello.c )
 	set_target_properties( lucid-hello PROPERTIES SUFFIX ".elf" )
+	add_executable( lucid-gdb tests/console/gdb.c )
+	set_target_properties( lucid-gdb PROPERTIES SUFFIX ".elf" )
+	target_compile_options( lucid-gdb PRIVATE -g -O0 )
 endif()
 
 # the PC's tools: the daemon and its commands
