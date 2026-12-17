@@ -1,95 +1,66 @@
 # lucid
 
-Lucid dreaming, for a Dreamcast: a suite for driving a running console from a PC. Push a program and run it, read its log as it runs, send it
-commands and get replies, give it the PC's files, take screenshots, debug it with GDB, reboot it, all without swapping a disc. Over the serial
-port (a coder cable) for now; the transport is a layer of its own, so a Broadband Adapter can be another.
-
-AGPL-3.0 (`LICENSE`).
+Drives a running Dreamcast from a PC: push a program and run it, read its log, send it commands, give it the PC's files, take screenshots,
+debug it with GDB, reboot it, all without swapping a disc. Over a coder cable for now; the transport is its own layer, so a Broadband
+Adapter can be another.
 
 ## Parts
 
-- The link (`include/lucid/core.h`, `src/core/`), the part both ends share: frames over a byte stream (COBS, CRC32), delivered once and in
-  order (sequence numbers, cumulative acknowledgements, a window of resends), on numbered channels (control, log, console lines, files,
-  uploads, screenshots, GDB, a program's own), and a session that starts again when either end does. Freestanding C11: no allocation and no
-  OS, fed bytes and the time by its caller, so the same code runs in the PC's tools, in a KallistiOS program, while GDB has the console
-  stopped with interrupts off, and in a loader with no OS at all. What the channels carry: `include/lucid/messages.h`.
-- The PC's daemon and its commands (`src/host/`, C++17, Linux and Windows): it holds the transport (a serial port at any baud, a pty such as
-  Flycast's serial port, or a TCP connection), answers the console's dcload syscalls from a directory (its `/pc`; a path never leaves it),
-  and offers TCP ports: control (push, status, ping, reboot, exit, shot, log), the console's lines, and GDB's remote protocol.
+- **`lucid`** (`src/host/`, C++17, Linux and Windows): the daemon and its commands. It holds the serial port (or a pty, or a TCP
+  connection), serves a directory as the console's `/pc`, and offers TCP ports for control, the program's console and GDB.
+- **The loader and stub** (`src/loader/`, `src/stub/`, no OS): the disc's boot program puts the stub where dcload lives (0x8c004000) and
+  speaks dcload's interface, so any KallistiOS program gets its console output, `/pc` and GDB through it. Boot the disc once; every program
+  after comes over the cable, and returns to the stub when it exits.
+- **`liblucid`** (`include/lucid/lucid.h`, `src/console/`): optional, for a program that wants the link while it runs without blocking:
+  the port on interrupts, a link thread, console lines, screenshots, and the PC's requests to stop or reboot.
+- **The link** (`include/lucid/core.h`, `src/core/`): what both ends share. CRC-checked frames, delivered once and in order on numbered
+  channels, with sessions that restart when either end does. Freestanding C: no allocation, no OS. The channels' formats are in
+  `include/lucid/messages.h`.
 
-- The stub (`src/stub/`, no OS, the serial port polled): resident at 0x8c004000 where dcload is, it takes programs from the PC (written where
-  their ELF says, the caches purged before they run), runs them, and answers their dcload syscalls over the link while they run: their
-  output on the log channel (not waited for), `/pc`'s files and directories, GDB's bytes. A program's EXIT syscall brings it back (its exit
-  code is passed on), and the PC can reboot the console through it. About 7 KB of code and 17 KB of data, below its 4 KB stack.
-- The loader (`src/loader/`): the disc's program. It puts the stub it carries in place and starts it, so a disc of the loader and any data
-  (`/cd`) is booted once and every program after it comes over the cable.
+## Build
 
-- The library (`include/lucid/lucid.h`, `src/console/lucid.c`, `liblucid.a`): lucid in a KallistiOS program the stub runs. The serial port
-  is the program's then (interrupts fill and empty rings, so nothing waits on its 16-byte FIFO), a thread owns the link, and dcload's
-  transport is replaced, so KallistiOS's `/pc`, console output and GDB stub go over it without holding the program: output is queued, a
-  file request waits on a semaphore while the link carries it. It adds the console's lines (`lucid_console_read` / `_write`), a
-  screenshot of what is displayed (from the display's registers: its address, size, depth and fields), and the PC's requests: stop so
-  another program can run (`lucid_on_exit`, called from `lucid_poll` in the program's thread), reboot. A program that never calls
-  `lucid_init` still has all of the stub's.
+    cmake -S . -B build && cmake --build build                  # the PC's: lucid and the tests
+
+    source $KOS_BASE/environ.sh                                 # the console's: the loader, liblucid and three test programs
+    cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN -DLUCID_BAUD=781250 && cmake --build build_dc
+    $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # the disc (data/ is its /cd)
+
+`cmake --install build_dc` puts liblucid in KallistiOS's addons. The test programs: `lucid-hello` (knows nothing of lucid),
+`lucid-program` (uses liblucid), `lucid-gdb` (waits in GDB's stub).
+
+## Use
+
+    lucid serve /dev/ttyUSB0 --baud 781250 --root ~/dc/files    # COM5 on Windows; --listen 0.0.0.0 to be driven from another PC
+    lucid push program.elf                                      # a running program is asked to exit first (or the console rebooted)
+    lucid log | console | shot screen.png | status | ping | reboot | exit
+    sh-elf-gdb program.elf -ex "target remote 127.0.0.1:7772"
+
+The commands reach the daemon at `--at host:port` (or `LUCID_AT`; 127.0.0.1:7770 by default). The console's lines are the control port +1.
+On Linux the daemon sets an FTDI cable's latency timer to 1 ms (root may be needed); on Windows set it in the port's advanced settings.
+
+## In a program
 
 ```c
 #include <lucid/lucid.h>
 
-lucid_init( "my program" );          // early in main
-lucid_on_exit( stopTheMainLoop );    // (else the PC's push ends it for it)
+lucid_init( "my program" );          // early in main; -1 if not started by lucid's stub
+lucid_on_exit( stopTheMainLoop );    // (else the PC's push ends the program for it)
 for ( ;; ) {
 	lucid_poll();
 	char line[256];
-	if ( lucid_console_read( line, sizeof( line ) ) ) { /* a command */ }
+	if ( lucid_console_read( line, sizeof( line ) ) ) lucid_console_write( "ok\n", 3 );
 	...
 }
 ```
 
-dcload's interface is kept: KallistiOS programs find `/pc`, their console output and GDB through it whether it is answered by lucid's loader
-on the console or by a program's own lucid library.
+## Flycast
 
-## Use
-
-    lucid serve /dev/ttyUSB0 --baud 781250 --root ~/dc/files     # (COM5 on Windows; tcp:host:port for a port served elsewhere)
-    lucid push program.elf          # upload and run it (a running program is asked to go back to the loader first)
-    lucid log                       # its log as it comes
-    lucid console                   # its console's lines, both ways
-    lucid shot screen.png
-    lucid status | ping | reboot | exit
-    sh-elf-gdb program.elf -ex "target remote 127.0.0.1:7772"
-
-The commands ask a daemon through its control port (`--at host:port` or `LUCID_AT`, 127.0.0.1:7770 by default), so the daemon can run on
-the PC the cable is plugged into and be driven from another (`lucid serve ... --listen 0.0.0.0`). A program pushed or a shot taken travels
-over that connection, not as a path. An FTDI cable holds what it receives up to 16 ms by default: the daemon sets it to 1 ms on Linux (its
-sysfs file; root may be needed); on Windows it is the port's advanced settings.
-
-## Build
-
-The PC's (the tools and the tests):
-
-    cmake -S . -B build && cmake --build build -j4 && ./build/test_core
-
-The console's (KallistiOS's toolchain, its `environ.sh` sourced):
-
-    cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN && cmake --build build_dc -j4
-
-The code style is in `.clang-format` (tabs, `f( x )`, attached braces).
-
-The console's side (the stub, the loader, `liblucid.a`, and three programs to try: `lucid-hello` knows nothing of lucid, `lucid-program`
-uses the library, `lucid-gdb` waits for GDB; `cmake --install build_dc` puts the library and its header in KallistiOS's addons):
-
-    cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN -DLUCID_BAUD=781250 && cmake --build build_dc
-    $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # (the disc: the loader and /cd)
-
-`lucid-gdb` stops in KallistiOS's GDB stub (`gdb_init`) until GDB attaches: `sh-elf-gdb build_dc/lucid-gdb.elf -ex "target remote :7772"`.
-
-In Flycast, the serial port as a pty: `flycast -config config:Debug.SerialConsoleEnabled=yes,config:Debug.SerialPTY=yes lucid.cdi` says
-where the pty is (`Pseudoterminal is at /dev/pts/N`), which is what `lucid serve` is given.
+`flycast -config config:Debug.SerialConsoleEnabled=yes,config:Debug.SerialPTY=yes lucid.cdi` puts the serial port on a pty (its log says
+which); give that to `lucid serve`. Screenshots of what the PVR draws also need `config:rend.EmulateFramebuffer=yes`.
 
 ## Tests
 
-- `tests/test_core.cpp`: COBS and CRC32 against known values, then two links over simulated pipes that drop, corrupt, duplicate, delay and
-  split what they carry, sending messages of up to 5 KB both ways on four channels with a receiver that sometimes refuses: everything
-  arrives, once, in order. An end that starts again mid-stream, and a HELLO that arrives twice.
-- `tests/test_host.cpp`: the daemon against a fake console over a pty pair: dcload's file syscalls (and paths that try to leave the root),
-  the program's output in the log, a push to the loader and one through a running program, a shot, console lines and GDB's bytes both ways.
+- `test_core`: the link over simulated pipes that drop, corrupt, duplicate, delay and split, both ways on several channels, with a receiver
+  that sometimes refuses, an end that restarts mid-stream, and a handshake that arrives twice.
+- `test_host`: the daemon against a fake console over a pty pair: dcload's file calls (and paths that try to leave the root), output,
+  pushes to the stub and through a running program, a screenshot, console lines and GDB bytes.
