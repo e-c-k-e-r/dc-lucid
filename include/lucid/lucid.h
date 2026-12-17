@@ -19,7 +19,7 @@ void lucid_shutdown( void );
 // whether the PC is there
 int lucid_connected( void );
 
-// a whole line from the PC's console (no newline), or 0; and text for it
+// a whole line from the PC's console (no newline; lines up to 8 KB), or 0; and text for it (as the link takes it)
 size_t lucid_console_read( char* line, size_t size );
 void lucid_console_write( const char* text, size_t size );
 

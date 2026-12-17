@@ -55,7 +55,7 @@ static int ringWriteAll( ring_t* r, const uint8_t* data, size_t size ) {
 	return ok;
 }
 
-static uint8_t rxData[8192], txData[8192], logData[8192], consoleOutData[2048], consoleInData[2048], gdbInData[2048], gdbOutData[2048];
+static uint8_t rxData[8192], txData[8192], logData[8192], consoleOutData[8192], consoleInData[8192], gdbInData[2048], gdbOutData[2048];
 static ring_t rx = { rxData, sizeof( rxData ), 0, 0 }, tx = { txData, sizeof( txData ), 0, 0 }, logRing = { logData, sizeof( logData ), 0, 0 };
 static ring_t consoleOut = { consoleOutData, sizeof( consoleOutData ), 0, 0 }, consoleIn = { consoleInData, sizeof( consoleInData ), 0, 0 };
 static ring_t gdbIn = { gdbInData, sizeof( gdbInData ), 0, 0 }, gdbOut = { gdbOutData, sizeof( gdbOutData ), 0, 0 };
@@ -538,7 +538,16 @@ size_t lucid_console_read( char* line, size_t size ) {
 }
 
 void lucid_console_write( const char* text, size_t size ) {
-	for ( int tries = 0; !ringWriteAll( &consoleOut, (const uint8_t*) text, size ) && tries < 100 && running; ++tries ) thd_sleep( 2 );
+	// (what fits, then the rest as the link takes it; with no PC, given up after a while)
+	for ( int idle = 0; size && running && idle < 500; ) {
+		const irq_mask_t old = irq_disable();
+		size_t n = 0;
+		while ( n < size && ringPush( &consoleOut, (uint8_t) text[n] ) ) ++n;
+		irq_restore( old );
+		text += n;
+		size -= n;
+		if ( size ) { thd_sleep( 2 ); idle = n ? 0 : idle + 1; }
+	}
 }
 
 void lucid_on_exit( void ( *handler )( void ) ) { exitHandler = handler; }
