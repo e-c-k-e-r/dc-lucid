@@ -9,8 +9,11 @@
 extern "C" {
 #endif
 
-// from main, early: 0 when the link is up (the PC answers later; nothing waits for it). `name` is what the PC is told
+// from main, early: 0 when the link is up (the PC answers later; nothing waits for it), -1 when the program was not started by lucid's stub
+// (booted from a disc, or under dcload: the port is left as it was). `name` is what the PC is told
 int lucid_init( const char* name );
+// whether lucid's stub started the program
+int lucid_present( void );
 // (at exit by itself: the port and dcload's transport given back to the stub)
 void lucid_shutdown( void );
 // whether the PC is there

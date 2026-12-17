@@ -460,8 +460,15 @@ static int transport( dcload_cmd_t command, void* p1, void* p2, void* p3 ) {
 	}
 }
 
+// dcload's magic, and lucid's after its syscall
+int lucid_present( void ) {
+	const volatile uint32_t* p = (const volatile uint32_t*) 0x8c004000;
+	return p[1] == 0xdeadbeef && p[3] == ( 'L' | 'U' << 8 | 'C' << 16 | (uint32_t) 'D' << 24 );
+}
+
 int lucid_init( const char* name ) {
 	if ( running ) return 0;
+	if ( !lucid_present() ) return -1;
 	strncpy( programName, name ? name : "program", sizeof( programName ) - 1 );
 	sem_init( &fileDone, 0 );
 	// (the polled clock: how often its loop goes round in 10 ms)
