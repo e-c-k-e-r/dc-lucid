@@ -178,6 +178,7 @@ void Daemon::sessionStarted( const lucid_hello& peer ) {
 	incoming.clear();
 	files.closeAll();
 	pendingFile.clear();
+	programRunning = false;
 	if ( shotClient ) { reply( shotClient, "error the console started again" ); shotClient = 0; }
 	if ( push ) {
 		if ( push->uploading ) finishPush( false, "the console started again during the upload" );
@@ -262,11 +263,12 @@ void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
 					if ( push && push->uploading ) finishPush( code == 0, text );
 					else say( "console: " + std::to_string( code ) + " " + text );
 				} break;
-				case LUCID_CONTROL_EXITED: say( "the program exited (" + std::to_string( r.i32() ) + ")" ); break;
+				case LUCID_CONTROL_EXITED: programRunning = false; say( "the program exited (" + std::to_string( r.i32() ) + ")" ); break;
 				case LUCID_CONTROL_RUNNING: {
 					char text[48];
 					std::snprintf( text, sizeof( text ), "a program runs from 0x%08x", r.u32() );
 					say( text );
+					programRunning = true;
 				} break;
 				case LUCID_CONTROL_PING: {
 					Writer w;
@@ -429,15 +431,16 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		p->name = command.substr( 5 );
 		p->deadline = now + 60000;
 		push = std::move( p );
-		// (the stub takes it; a program is asked to go back to it first)
-		if ( ready && link.peer.role == LUCID_ROLE_STUB ) startUpload( now );
+		// (the stub takes it; a lucid program is asked to go back to it first, any other is rebooted out of)
+		if ( ready && link.peer.role == LUCID_ROLE_STUB && !programRunning ) startUpload( now );
+		else if ( ready && link.peer.role == LUCID_ROLE_STUB ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_REBOOT } );
 		else if ( ready && link.peer.role == LUCID_ROLE_PROGRAM ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_EXIT } );
 		return;
 	}
 	if ( command == "status" ) {
 		std::string s = "ok connected=" + std::string( ready ? "1" : "0" );
 		if ( ready ) s += std::string( " role=" ) + roleName( link.peer.role ) + " name=" + link.peer.name + " window=" + std::to_string( link.window ) + " payload=" + std::to_string( link.max_payload );
-		s += " errors=" + std::to_string( link.errors );
+		s += " errors=" + std::to_string( link.errors ) + " timeouts=" + std::to_string( link.timeouts ) + " resends=" + std::to_string( link.fastResends );
 		reply( c.id, s );
 	} else if ( command == "reboot" || command == "exit" ) {
 		if ( !ready ) { reply( c.id, "error no console" ); return; }

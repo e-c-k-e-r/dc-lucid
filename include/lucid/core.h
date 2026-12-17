@@ -41,6 +41,9 @@ enum {
 
 // IEEE CRC32 (zlib's): lucid_crc32( 0, data, size ), or continued from an earlier result
 uint32_t lucid_crc32( uint32_t crc, const void* data, size_t size );
+// (a byte at a time, on the register as it runs: start at 0xFFFFFFFF, the CRC is its complement at the end)
+extern const uint32_t* lucid_crc32_table;
+static inline uint32_t lucid_crc32_byte( uint32_t state, uint8_t b ) { return lucid_crc32_table[( state ^ b ) & 0xFF] ^ ( state >> 8 ); }
 
 // COBS: `out` holds size + size / 254 + 1 bytes; no zero is written. Decoding: the size, or -1 for what no encoding makes
 size_t lucid_cobs_encode( const uint8_t* in, size_t size, uint8_t* out );
@@ -88,14 +91,16 @@ typedef struct lucid_link {
 	// receiving
 	uint16_t rx_expected;
 	int ack_due;
+	// (a frame is decoded and its CRC kept as its bytes come, so its end costs little: a byte stream from a FIFO of 16 is read in time)
 	size_t rx_size;
-	int rx_overflow;
-	uint8_t rx_encoded[LUCID_MAX_ENCODED];
+	uint16_t rx_length;
+	uint8_t rx_left, rx_code, rx_started, rx_bad;
+	uint32_t rx_crc;
 	uint8_t rx_frame[LUCID_MAX_FRAME];
 	uint8_t tx_frame[LUCID_MAX_FRAME];
 	uint8_t tx_encoded[LUCID_MAX_ENCODED];
-	// what was dropped (bad CRC, length, version, COBS, overlong)
-	uint32_t errors;
+	// what was dropped (bad CRC, length, version, COBS, overlong), and how often the window was sent again (timeouts, duplicate acks)
+	uint32_t errors, timeouts, fastResends;
 } lucid_link;
 
 // `self.session` should differ on every start (a counter kept somewhere, or a timer's value); `rto`: milliseconds before frames are sent again

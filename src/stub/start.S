@@ -1,0 +1,79 @@
+! the stub's start, at 0x8c004000 where dcload's is: KallistiOS finds dcload's magic at +4 and its syscall at +8
+	.section .text.start, "ax"
+	.global _start
+_start:
+	bra	start
+	nop
+	.long	0xdeadbeef		! (+4: dcload's magic)
+	.long	_lucid_syscall		! (+8: its syscall: r4 the command, r5-r7 its parameters)
+
+start:
+	mov.l	sr_value, r0
+	ldc	r0, sr
+	mov.l	stack_top, r15
+	! .bss zeroed
+	mov.l	bss_start, r1
+	mov.l	bss_end, r2
+	mov	#0, r0
+1:	cmp/hs	r2, r1
+	bt	2f
+	mov.l	r0, @r1
+	bra	1b
+	add	#4, r1
+2:	mov.l	main_address, r0
+	jsr	@r0
+	nop
+3:	bra	3b
+	nop
+
+! back from a program (its EXIT syscall): the stub's own stack again, interrupts masked, .bss as it was; r4 the program's exit code
+	.global _lucid_restart
+_lucid_restart:
+	mov.l	sr_value, r0
+	ldc	r0, sr
+	mov.l	stack_top, r15
+	mov.l	after_address, r0
+	jsr	@r0
+	nop
+4:	bra	4b
+	nop
+
+! every operand cache line written back and invalidated, then the instruction cache invalidated: called at its P2 (uncached) address, as
+! the cache's registers and arrays are only touched from there
+	.global _lucid_cache_purge
+	.align	2
+_lucid_cache_purge:
+	mov.l	oc_array, r1
+	mov.l	oc_lines, r2
+	mov	#0, r0
+5:	mov.l	r0, @r1			! (a write to an entry with U set writes its line back first)
+	add	#32, r1
+	dt	r2
+	bf	5b
+	mov.l	ccr, r1
+	mov.l	@r1, r0
+	mov.l	ccr_ici, r2
+	or	r2, r0
+	mov.l	r0, @r1
+	nop
+	nop
+	nop
+	nop
+	nop
+	nop
+	nop
+	nop
+	rts
+	nop
+
+	.align	2
+sr_value:	.long	0x400000f0	! (privileged, interrupts masked)
+stack_top:	.long	0x8c010000
+bss_start:	.long	_bss_start
+bss_end:	.long	_bss_end
+main_address:	.long	_lucid_stub_main
+after_address:	.long	_lucid_stub_after
+oc_array:	.long	0xf4000000
+oc_lines:	.long	512
+ccr:		.long	0xff00001c
+ccr_ici:	.long	0x00000800

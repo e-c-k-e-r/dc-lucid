@@ -3,6 +3,7 @@
 // IEEE 802.3, reflected (0xEDB88320), as zlib
 static uint32_t table[256];
 static int tabled = 0;
+const uint32_t* lucid_crc32_table = table;
 
 static void makeTable( void ) {
 	for ( uint32_t i = 0; i < 256; ++i ) {

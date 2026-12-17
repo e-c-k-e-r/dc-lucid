@@ -26,6 +26,31 @@ target_include_directories( lucid_core PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE
 target_compile_options( lucid_core PRIVATE -Wall -Wextra -Wno-unused-parameter )
 add_library( lucid::core ALIAS lucid_core )
 
+# the console's stub and its loader: no OS, so the compiler itself (not KallistiOS's wrapper, which adds its libraries and start), its
+# headers for their types only
+if ( LUCID_CONSOLE )
+	set( LUCID_BAUD 781250 CACHE STRING "the console's baud (781250 and 1562500 are exact)" )
+	set( SH_GCC ${KOS_CC_BASE}/bin/sh-elf-gcc )
+	set( SH_OBJCOPY ${KOS_CC_BASE}/bin/sh-elf-objcopy )
+	set( BARE_FLAGS -ml -m4-single -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-PIC -fno-PIE -Wall -Wextra -Wno-unused-parameter -Wno-type-limits
+		-DLUCID_MAX_WINDOW=4 -DLUCID_BAUD=${LUCID_BAUD} -D__DREAMCAST__ -D_arch_dreamcast=1 -D_arch_sub_pristine=1
+		-I${PROJECT_SOURCE_DIR}/include -isystem ${KOS_BASE}/include -isystem ${KOS_BASE}/kernel/arch/dreamcast/include )
+	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
+	add_custom_command( OUTPUT stub.elf stub.bin
+		COMMAND ${SH_GCC} ${BARE_FLAGS} -T ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${STUB_SOURCES} -lgcc -o stub.elf
+		COMMAND ${SH_OBJCOPY} -O binary stub.elf stub.bin
+		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h
+		COMMENT "the stub" )
+	add_custom_command( OUTPUT lucid-loader.elf
+		COMMAND ${SH_GCC} ${BARE_FLAGS} -Wa,-I${CMAKE_CURRENT_BINARY_DIR} -T ${PROJECT_SOURCE_DIR}/src/loader/loader.ld ${PROJECT_SOURCE_DIR}/src/loader/loader.S -o lucid-loader.elf
+		DEPENDS stub.bin ${PROJECT_SOURCE_DIR}/src/loader/loader.S ${PROJECT_SOURCE_DIR}/src/loader/loader.ld
+		COMMENT "the loader" )
+	add_custom_target( loader ALL DEPENDS lucid-loader.elf )
+	# (a KallistiOS program that knows nothing of lucid, for the stub to run)
+	add_executable( lucid-hello tests/console/hello.c )
+	set_target_properties( lucid-hello PROPERTIES SUFFIX ".elf" )
+endif()
+
 # the PC's tools: the daemon and its commands
 if ( NOT LUCID_CONSOLE )
 	find_package( Threads REQUIRED )

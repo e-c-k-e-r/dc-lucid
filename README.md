@@ -17,6 +17,13 @@ AGPL-3.0 (`LICENSE`).
   Flycast's serial port, or a TCP connection), answers the console's dcload syscalls from a directory (its `/pc`; a path never leaves it),
   and offers TCP ports: control (push, status, ping, reboot, exit, shot, log), the console's lines, and GDB's remote protocol.
 
+- The stub (`src/stub/`, no OS, the serial port polled): resident at 0x8c004000 where dcload is, it takes programs from the PC (written where
+  their ELF says, the caches purged before they run), runs them, and answers their dcload syscalls over the link while they run: their
+  output on the log channel (not waited for), `/pc`'s files and directories, GDB's bytes. A program's EXIT syscall brings it back (its exit
+  code is passed on), and the PC can reboot the console through it. About 7 KB of code and 17 KB of data, below its 4 KB stack.
+- The loader (`src/loader/`): the disc's program. It puts the stub it carries in place and starts it, so a disc of the loader and any data
+  (`/cd`) is booted once and every program after it comes over the cable.
+
 dcload's interface is kept: KallistiOS programs find `/pc`, their console output and GDB through it whether it is answered by lucid's loader
 on the console or by a program's own lucid library.
 
@@ -46,6 +53,14 @@ The console's (KallistiOS's toolchain, its `environ.sh` sourced):
     cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN && cmake --build build_dc -j4
 
 The code style is in `.clang-format` (tabs, `f( x )`, attached braces).
+
+The console's side (the stub, the loader, and `lucid-hello`, a KallistiOS program that knows nothing of lucid):
+
+    cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN -DLUCID_BAUD=781250 && cmake --build build_dc
+    $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # (the disc: the loader and /cd)
+
+In Flycast, the serial port as a pty: `flycast -config config:Debug.SerialConsoleEnabled=yes,config:Debug.SerialPTY=yes lucid.cdi` says
+where the pty is (`Pseudoterminal is at /dev/pts/N`), which is what `lucid serve` is given.
 
 ## Tests
 

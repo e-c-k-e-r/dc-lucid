@@ -103,15 +103,23 @@ static void onAck( lucid_link* link, uint16_t ack, int pure, uint32_t now ) {
 		link->sent_at = now; // (the rest are given their time again)
 		if ( link->recovering && !after16( link->recover, ack ) ) link->recovering = 0;
 	} else if ( pure && !link->recovering && ack == link->tx_base && link->tx_next != link->tx_base && ++link->duplicates >= DUPLICATES_RESEND ) {
+		++link->fastResends;
 		resendWindow( link, now );
 	}
 }
 
+static void restartFrame( lucid_link* link ) {
+	link->rx_size = 0;
+	link->rx_length = 0;
+	link->rx_left = link->rx_code = link->rx_started = link->rx_bad = 0;
+	link->rx_crc = 0xFFFFFFFFu;
+}
+
+// a frame whose CRC was checked as it came
 static void onFrame( lucid_link* link, const uint8_t* f, size_t size, uint32_t now ) {
-	if ( size < LUCID_HEADER + LUCID_TRAILER ) { ++link->errors; return; }
+	(void) size;
 	const size_t length = get16( f + 8 );
-	if ( f[0] != LUCID_VERSION || length > LUCID_MAX_PAYLOAD || size != LUCID_HEADER + length + LUCID_TRAILER ) { ++link->errors; return; }
-	if ( get32( f + LUCID_HEADER + length ) != lucid_crc32( 0, f, LUCID_HEADER + length ) ) { ++link->errors; return; }
+	if ( f[0] != LUCID_VERSION ) { ++link->errors; return; }
 	const uint8_t channel = f[1], kind = f[2], flags = f[3];
 	const uint16_t seq = get16( f + 4 ), ack = get16( f + 6 );
 	const uint8_t* data = f + LUCID_HEADER;
@@ -138,25 +146,49 @@ void lucid_link_init( lucid_link* link, const lucid_callbacks* callbacks, const 
 	link->rto = rto ? rto : 250;
 	link->hello_at = now;
 	(void) lucid_crc32( 0, NULL, 0 ); // (its table, before another thread can ask)
+	restartFrame( link );
+}
+
+// a decoded byte: kept, and in the CRC while it is the header's or the payload's (the length is known once the header is)
+static inline void putByte( lucid_link* link, uint8_t b ) {
+	const size_t i = link->rx_size;
+	if ( i >= LUCID_MAX_FRAME ) { link->rx_bad = 1; return; }
+	link->rx_frame[i] = b;
+	link->rx_size = i + 1;
+	if ( i < LUCID_HEADER || i < (size_t) LUCID_HEADER + link->rx_length ) link->rx_crc = lucid_crc32_byte( link->rx_crc, b );
+	if ( i == 9 ) {
+		link->rx_length = get16( link->rx_frame + 8 );
+		if ( link->rx_length > LUCID_MAX_PAYLOAD ) link->rx_bad = 1;
+	}
+}
+
+static void endFrame( lucid_link* link, uint32_t now ) {
+	if ( !link->rx_started ) return; // (nothing between two delimiters: the one before a frame)
+	const size_t size = link->rx_size;
+	const int whole = !link->rx_bad && link->rx_left == 0 && size >= LUCID_HEADER + LUCID_TRAILER && size == (size_t) LUCID_HEADER + link->rx_length + LUCID_TRAILER;
+	if ( whole && get32( link->rx_frame + LUCID_HEADER + link->rx_length ) == ~link->rx_crc ) onFrame( link, link->rx_frame, size, now );
+	else ++link->errors;
 }
 
 void lucid_link_input( lucid_link* link, const uint8_t* bytes, size_t size, uint32_t now ) {
 	for ( size_t i = 0; i < size; ++i ) {
 		const uint8_t b = bytes[i];
-		if ( b != 0 ) {
-			if ( link->rx_size < sizeof( link->rx_encoded ) ) link->rx_encoded[link->rx_size++] = b;
-			else link->rx_overflow = 1;
+		if ( b == 0 ) {
+			endFrame( link, now );
+			restartFrame( link );
 			continue;
 		}
-		// a delimiter: what came before it is a frame (nothing: the one before a frame)
-		if ( link->rx_overflow ) ++link->errors;
-		else if ( link->rx_size ) {
-			const long n = lucid_cobs_decode( link->rx_encoded, link->rx_size, link->rx_frame );
-			if ( n < 0 ) ++link->errors;
-			else onFrame( link, link->rx_frame, (size_t) n, now );
+		if ( link->rx_bad ) continue;
+		// COBS as it comes: a code (and the zero the last one stood for), or a byte of its run
+		if ( link->rx_left == 0 ) {
+			if ( link->rx_started && link->rx_code != 0xFF ) putByte( link, 0 );
+			link->rx_code = b;
+			link->rx_left = (uint8_t) ( b - 1 );
+			link->rx_started = 1;
+		} else {
+			putByte( link, b );
+			--link->rx_left;
 		}
-		link->rx_size = 0;
-		link->rx_overflow = 0;
 	}
 	if ( link->ack_due ) emit( link, LUCID_CHANNEL_CONTROL, LUCID_ACK, 0, 0, NULL, 0, now );
 }
@@ -169,7 +201,10 @@ void lucid_link_poll( lucid_link* link, uint32_t now ) {
 		}
 		return;
 	}
-	if ( link->tx_next != link->tx_base && reached( now, link->sent_at + link->rto ) ) resendWindow( link, now );
+	if ( link->tx_next != link->tx_base && reached( now, link->sent_at + link->rto ) ) {
+		++link->timeouts;
+		resendWindow( link, now );
+	}
 	if ( link->ack_due ) emit( link, LUCID_CHANNEL_CONTROL, LUCID_ACK, 0, 0, NULL, 0, now );
 }
 

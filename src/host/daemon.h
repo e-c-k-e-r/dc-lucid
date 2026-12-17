@@ -96,6 +96,7 @@ private:
 	struct Push { int client = 0; Program program; std::string name; bool uploading = false; uint32_t deadline = 0; };
 	std::unique_ptr<Push> push;
 	int shotClient = 0, pingClient = 0;
+	bool programRunning = false; // (under the stub: a program that is not lucid's, which only a reboot stops)
 	uint32_t pingSent = 0, shotDeadline = 0;
 	std::vector<uint8_t> pendingFile; // (a read of the console's input, waiting for it)
 	std::vector<uint8_t> typed;
