@@ -1,0 +1,487 @@
+#include "daemon.h"
+#include "bytes.h"
+
+#include <lucid/messages.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <random>
+
+namespace lucid {
+
+static const char* roleName( uint8_t role ) {
+	switch ( role ) {
+		case LUCID_ROLE_HOST: return "host";
+		case LUCID_ROLE_PROGRAM: return "program";
+		case LUCID_ROLE_STUB: return "stub";
+		default: return "?";
+	}
+}
+
+Daemon::Daemon( Options o )
+	: options( std::move( o ) ),
+	  files( options.root, FileServer::Hooks{
+		[this]( const uint8_t* data, size_t size ) { log( data, size ); },
+		[this]( uint8_t* data, size_t size ) {
+			const size_t n = std::min( size, typed.size() );
+			std::memcpy( data, typed.data(), n );
+			typed.erase( typed.begin(), typed.begin() + (long) n );
+			return n;
+		} } ) {}
+
+Daemon::~Daemon() {
+	stop();
+	if ( logFile ) std::fclose( logFile );
+}
+
+void Daemon::say( const std::string& text ) { std::fprintf( stderr, "lucid: %s\n", text.c_str() ); }
+
+void Daemon::post( Event event ) {
+	{
+		std::lock_guard<std::mutex> lock( eventsMutex );
+		events.push_back( std::move( event ) );
+	}
+	eventsWake.notify_one();
+}
+
+bool Daemon::start( std::string& error ) {
+	os::startup();
+	if ( !options.logFile.empty() && !( logFile = std::fopen( options.logFile.c_str(), "ab" ) ) ) { error = "cannot write " + options.logFile; return false; }
+	const uint16_t ports[3] = { options.controlPort, options.consolePort, options.gdbPort };
+	uint16_t* bound[3] = { &boundControl, &boundConsole, &boundGdb };
+	for ( int i = 0; i < 3; ++i ) {
+		listeners[i] = os::listenTcp( options.listen, ports[i], error, bound[i] );
+		if ( listeners[i] == os::BAD_SOCKET ) return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock( transportMutex );
+		transport = openTransport( options.transport, options.baud, error );
+		if ( !transport ) return false;
+	}
+	// (a session id another each start: the console tells a restart from a HELLO sent twice by it)
+	session = (uint32_t) std::random_device{}() ^ os::millis();
+	lucid_callbacks callbacks{ this, onWrite, onReceive, onSession };
+	lucid_hello self{};
+	self.role = LUCID_ROLE_HOST;
+	self.session = session;
+	std::snprintf( self.name, sizeof( self.name ), "lucid" );
+	lucid_link_init( &link, &callbacks, &self, options.rto, os::millis() );
+	running = true;
+	transportThread = std::thread( [this] { readTransport(); } );
+	for ( int i = 0; i < 3; ++i ) {
+		acceptors[i] = std::thread( [this, i] {
+			for ( ;; ) {
+				const auto s = os::acceptTcp( listeners[i] );
+				if ( s == os::BAD_SOCKET ) return;
+				if ( !running ) { os::closeSocket( s ); return; }
+				Event e{ Event::Accept };
+				e.endpoint = (Endpoint) i;
+				e.socket = s;
+				post( std::move( e ) );
+			}
+		} );
+	}
+	say( "on " + transport->describe() + " at " + std::to_string( options.baud ) + " baud; control " + options.listen + ":" + std::to_string( boundControl ) +
+		", console :" + std::to_string( boundConsole ) + ", gdb :" + std::to_string( boundGdb ) + "; /pc is " + files.root() );
+	return true;
+}
+
+// bytes from the console, as they come; a transport that went away is opened again (a cable pulled out and in)
+void Daemon::readTransport() {
+	std::vector<uint8_t> buffer( 4096 );
+	while ( running ) {
+		Transport* t;
+		{
+			std::lock_guard<std::mutex> lock( transportMutex );
+			t = transport.get();
+		}
+		if ( !t ) {
+			std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
+			std::string error;
+			auto again = openTransport( options.transport, options.baud, error );
+			std::lock_guard<std::mutex> lock( transportMutex );
+			if ( again && running ) { transport = std::move( again ); say( "the transport is back" ); }
+			continue;
+		}
+		const long n = t->read( buffer.data(), buffer.size() );
+		if ( n > 0 ) {
+			Event e{ Event::Bytes };
+			e.bytes.assign( buffer.begin(), buffer.begin() + n );
+			post( std::move( e ) );
+		} else if ( n < 0 ) {
+			if ( !running ) return;
+			std::lock_guard<std::mutex> lock( transportMutex );
+			transport.reset();
+			post( Event{ Event::TransportGone } );
+		}
+	}
+}
+
+void Daemon::stop() {
+	if ( !running.exchange( false ) ) return;
+	eventsWake.notify_all();
+	{
+		std::lock_guard<std::mutex> lock( transportMutex );
+		if ( transport ) transport->close();
+	}
+	if ( transportThread.joinable() ) transportThread.join();
+	for ( int i = 0; i < 3; ++i ) {
+		os::shutdownSocket( listeners[i] );
+		os::closeSocket( listeners[i] );
+		if ( acceptors[i].joinable() ) acceptors[i].join();
+	}
+	for ( auto& [ id, c ] : clients ) os::shutdownSocket( c->socket );
+	for ( auto& [ id, c ] : clients ) {
+		if ( c->reader.joinable() ) c->reader.join();
+		os::closeSocket( c->socket );
+	}
+	clients.clear();
+}
+
+void Daemon::run() {
+	while ( running ) {
+		std::deque<Event> now;
+		{
+			std::unique_lock<std::mutex> lock( eventsMutex );
+			eventsWake.wait_for( lock, std::chrono::milliseconds( 2 ), [this] { return !events.empty() || !running; } );
+			now.swap( events );
+		}
+		const uint32_t t = os::millis();
+		for ( auto& e : now ) onEvent( e, t );
+		lucid_link_poll( &link, t );
+		pump( t );
+		checkDeadlines( t );
+	}
+}
+
+// the link's
+
+void Daemon::onWrite( void* user, const uint8_t* bytes, size_t size ) {
+	auto* d = (Daemon*) user;
+	std::lock_guard<std::mutex> lock( d->transportMutex );
+	if ( d->transport ) d->transport->write( bytes, size );
+}
+
+int Daemon::onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t* data, size_t size ) {
+	( (Daemon*) user )->receive( channel, flags, data, size );
+	return 0;
+}
+
+void Daemon::onSession( void* user, const lucid_hello* peer ) { ( (Daemon*) user )->sessionStarted( *peer ); }
+
+void Daemon::sessionStarted( const lucid_hello& peer ) {
+	say( std::string( "the console's " ) + roleName( peer.role ) + " (" + peer.name + ") is here" );
+	// (what was in flight is gone, and the files it had open)
+	outgoing.clear();
+	incoming.clear();
+	files.closeAll();
+	pendingFile.clear();
+	if ( shotClient ) { reply( shotClient, "error the console started again" ); shotClient = 0; }
+	if ( push ) {
+		if ( push->uploading ) finishPush( false, "the console started again during the upload" );
+		else if ( peer.role == LUCID_ROLE_STUB ) startUpload( os::millis() );
+	}
+}
+
+void Daemon::receive( uint8_t channel, uint8_t flags, const uint8_t* data, size_t size ) {
+	// (streams as they come; messages once whole)
+	switch ( channel ) {
+		case LUCID_CHANNEL_LOG: log( data, size ); return;
+		case LUCID_CHANNEL_CONSOLE:
+			for ( auto& [ id, c ] : clients ) if ( c->endpoint == Endpoint::Console ) os::sendAll( c->socket, data, size );
+			return;
+		case LUCID_CHANNEL_GDB:
+			for ( auto& [ id, c ] : clients ) if ( c->endpoint == Endpoint::Gdb ) os::sendAll( c->socket, data, size );
+			return;
+		default: break;
+	}
+	auto& m = incoming[channel];
+	m.insert( m.end(), data, data + size );
+	if ( flags & LUCID_END ) {
+		std::vector<uint8_t> whole;
+		whole.swap( m );
+		message( channel, std::move( whole ) );
+	}
+}
+
+// RGB from a shot's pixels
+static bool shotToRgb( const std::vector<uint8_t>& shot, std::vector<uint8_t>& rgb, uint32_t& width, uint32_t& height, std::string& error ) {
+	Reader r( shot );
+	width = r.u16();
+	height = r.u16();
+	const uint16_t stride = r.u16();
+	const uint8_t format = r.u8();
+	r.u8();
+	const size_t bpp = format == LUCID_SHOT_RGB888 ? 3 : format == LUCID_SHOT_XRGB8888 ? 4 : 2;
+	if ( r.bad || width == 0 || height == 0 || stride < width * bpp || r.left() < (size_t) stride * height ) { error = "a shot of the wrong size"; return false; }
+	rgb.resize( (size_t) width * height * 3 );
+	for ( uint32_t y = 0; y < height; ++y ) {
+		const uint8_t* row = r.here() + (size_t) y * stride;
+		uint8_t* out = rgb.data() + (size_t) y * width * 3;
+		for ( uint32_t x = 0; x < width; ++x, out += 3 ) {
+			const uint8_t* p = row + x * bpp;
+			const uint32_t v = format == LUCID_SHOT_XRGB8888 ? ( p[0] | p[1] << 8 | p[2] << 16 ) : format == LUCID_SHOT_RGB888 ? ( p[0] | p[1] << 8 | p[2] << 16 ) : (uint32_t) ( p[0] | p[1] << 8 );
+			switch ( format ) {
+				case LUCID_SHOT_RGB565: out[0] = (uint8_t) ( ( v >> 11 & 31 ) * 255 / 31 ); out[1] = (uint8_t) ( ( v >> 5 & 63 ) * 255 / 63 ); out[2] = (uint8_t) ( ( v & 31 ) * 255 / 31 ); break;
+				case LUCID_SHOT_RGB555: out[0] = (uint8_t) ( ( v >> 10 & 31 ) * 255 / 31 ); out[1] = (uint8_t) ( ( v >> 5 & 31 ) * 255 / 31 ); out[2] = (uint8_t) ( ( v & 31 ) * 255 / 31 ); break;
+				default: out[0] = (uint8_t) ( v >> 16 ); out[1] = (uint8_t) ( v >> 8 ); out[2] = (uint8_t) v; break;
+			}
+		}
+	}
+	return true;
+}
+
+void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
+	switch ( channel ) {
+		case LUCID_CHANNEL_FILE: {
+			std::vector<uint8_t> answer;
+			if ( files.handle( bytes, answer ) ) queue( LUCID_CHANNEL_FILE, std::move( answer ) );
+			else pendingFile = std::move( bytes ); // (a read of what is typed: when something is)
+		} break;
+		case LUCID_CHANNEL_SHOT: {
+			if ( !shotClient ) break;
+			std::vector<uint8_t> rgb;
+			uint32_t width, height;
+			std::string error;
+			if ( !shotToRgb( bytes, rgb, width, height, error ) ) reply( shotClient, "error " + error );
+			else {
+				const auto png = encodePng( rgb.data(), width, height );
+				reply( shotClient, "ok " + std::to_string( png.size() ) + " " + std::to_string( width ) + "x" + std::to_string( height ), &png );
+			}
+			shotClient = 0;
+		} break;
+		case LUCID_CHANNEL_CONTROL: {
+			Reader r( bytes );
+			switch ( r.u8() ) {
+				case LUCID_CONTROL_INFO: say( "console: " + r.rest() ); break;
+				case LUCID_CONTROL_RESULT: {
+					const int32_t code = r.i32();
+					const std::string text = r.rest();
+					if ( push && push->uploading ) finishPush( code == 0, text );
+					else say( "console: " + std::to_string( code ) + " " + text );
+				} break;
+				case LUCID_CONTROL_EXITED: say( "the program exited (" + std::to_string( r.i32() ) + ")" ); break;
+				case LUCID_CONTROL_RUNNING: {
+					char text[48];
+					std::snprintf( text, sizeof( text ), "a program runs from 0x%08x", r.u32() );
+					say( text );
+				} break;
+				case LUCID_CONTROL_PING: {
+					Writer w;
+					w.u8( LUCID_CONTROL_PONG ).u32( r.u32() );
+					queue( LUCID_CHANNEL_CONTROL, std::move( w.bytes ) );
+				} break;
+				case LUCID_CONTROL_PONG:
+					if ( pingClient ) { reply( pingClient, "ok " + std::to_string( os::millis() - pingSent ) + " ms" ); pingClient = 0; }
+					break;
+				default: break;
+			}
+		} break;
+		default: break;
+	}
+}
+
+void Daemon::queue( uint8_t channel, std::vector<uint8_t> bytes ) { outgoing[channel].push_back( Outgoing{ std::move( bytes ), 0 } ); }
+
+void Daemon::pump( uint32_t now ) {
+	if ( !lucid_link_ready( &link ) ) return;
+	const size_t payload = lucid_link_payload( &link );
+	while ( lucid_link_space( &link ) && !outgoing.empty() ) {
+		// (the next channel after the last one served that has something)
+		auto it = outgoing.upper_bound( turn );
+		if ( it == outgoing.end() ) it = outgoing.begin();
+		auto& q = it->second;
+		auto& m = q.front();
+		const size_t n = std::min( payload, m.bytes.size() - m.at );
+		const bool last = m.at + n == m.bytes.size();
+		if ( lucid_link_send( &link, it->first, last ? LUCID_END : 0, m.bytes.data() + m.at, n, now ) != 0 ) break;
+		m.at += n;
+		turn = it->first;
+		if ( last ) {
+			q.pop_front();
+			if ( q.empty() ) outgoing.erase( it );
+		}
+	}
+}
+
+void Daemon::log( const uint8_t* data, size_t size ) {
+	if ( options.echo ) { std::fwrite( data, 1, size, stdout ); std::fflush( stdout ); }
+	if ( logFile ) { std::fwrite( data, 1, size, logFile ); std::fflush( logFile ); }
+	for ( auto& [ id, c ] : clients ) if ( c->logStream ) os::sendAll( c->socket, data, size );
+}
+
+void Daemon::reply( int client, const std::string& text, const std::vector<uint8_t>* data ) {
+	auto it = clients.find( client );
+	if ( it == clients.end() ) return;
+	const std::string line = text + "\n";
+	os::sendAll( it->second->socket, line.data(), line.size() );
+	if ( data ) os::sendAll( it->second->socket, data->data(), data->size() );
+}
+
+void Daemon::dropClient( int id ) {
+	auto it = clients.find( id );
+	if ( it == clients.end() ) return;
+	os::shutdownSocket( it->second->socket );
+	if ( it->second->reader.joinable() ) it->second->reader.join();
+	os::closeSocket( it->second->socket );
+	clients.erase( it );
+}
+
+void Daemon::onEvent( Event& e, uint32_t now ) {
+	switch ( e.kind ) {
+		case Event::Bytes: lucid_link_input( &link, e.bytes.data(), e.bytes.size(), now ); break;
+		case Event::TransportGone: say( "the transport went away; trying it again" ); break;
+		case Event::Accept: {
+			auto c = std::make_unique<Client>();
+			c->id = nextClient++;
+			c->endpoint = e.endpoint;
+			c->socket = e.socket;
+			const int id = c->id;
+			const os::socket_t s = c->socket;
+			c->reader = std::thread( [this, id, s] {
+				std::vector<uint8_t> buffer( 4096 );
+				for ( ;; ) {
+					const long n = os::receive( s, buffer.data(), buffer.size() );
+					if ( n <= 0 ) break;
+					Event b{ Event::ClientBytes };
+					b.client = id;
+					b.bytes.assign( buffer.begin(), buffer.begin() + n );
+					post( std::move( b ) );
+				}
+				Event gone{ Event::ClientGone };
+				gone.client = id;
+				post( std::move( gone ) );
+			} );
+			clients[id] = std::move( c );
+		} break;
+		case Event::ClientGone: {
+			if ( push && push->client == e.client ) push->client = 0;
+			if ( shotClient == e.client ) shotClient = 0;
+			if ( pingClient == e.client ) pingClient = 0;
+			dropClient( e.client );
+		} break;
+		case Event::ClientBytes: {
+			auto it = clients.find( e.client );
+			if ( it == clients.end() ) break;
+			Client& c = *it->second;
+			if ( c.endpoint == Endpoint::Gdb ) { queue( LUCID_CHANNEL_GDB, std::move( e.bytes ) ); break; }
+			if ( c.endpoint == Endpoint::Console ) {
+				// (typed: a program reading its input through dcload has it first)
+				if ( !pendingFile.empty() ) {
+					typed.insert( typed.end(), e.bytes.begin(), e.bytes.end() );
+					std::vector<uint8_t> answer;
+					if ( files.handle( pendingFile, answer ) ) { queue( LUCID_CHANNEL_FILE, std::move( answer ) ); pendingFile.clear(); }
+				} else {
+					queue( LUCID_CHANNEL_CONSOLE, std::move( e.bytes ) );
+				}
+				break;
+			}
+			// control: lines, and after some commands that many bytes
+			size_t at = 0;
+			while ( at < e.bytes.size() ) {
+				if ( c.expecting ) {
+					const size_t n = std::min( c.expecting, e.bytes.size() - at );
+					c.payload.insert( c.payload.end(), e.bytes.begin() + (long) at, e.bytes.begin() + (long) ( at + n ) );
+					c.expecting -= n;
+					at += n;
+					if ( !c.expecting ) onControlCommand( c, c.command, std::move( c.payload ), now );
+					continue;
+				}
+				const char ch = (char) e.bytes[at++];
+				if ( ch == '\n' ) {
+					std::string line;
+					line.swap( c.line );
+					if ( !line.empty() && line.back() == '\r' ) line.pop_back();
+					onControlLine( c, line, now );
+				} else {
+					c.line += ch;
+				}
+			}
+		} break;
+	}
+}
+
+void Daemon::onControlLine( Client& c, const std::string& line, uint32_t now ) {
+	// "push <name> <bytes>": the bytes follow
+	if ( line.rfind( "push ", 0 ) == 0 ) {
+		const size_t space = line.rfind( ' ' );
+		const std::string size = line.substr( space + 1 );
+		if ( space <= 5 || size.empty() || size.find_first_not_of( "0123456789" ) != std::string::npos ) { reply( c.id, "error push <name> <bytes>, then the bytes" ); return; }
+		c.command = line.substr( 0, space );
+		c.expecting = std::stoul( size );
+		c.payload.clear();
+		if ( !c.expecting ) onControlCommand( c, c.command, {}, now );
+		return;
+	}
+	onControlCommand( c, line, {}, now );
+}
+
+void Daemon::onControlCommand( Client& c, const std::string& command, std::vector<uint8_t> payload, uint32_t now ) {
+	const bool ready = lucid_link_ready( &link );
+	if ( command.rfind( "push ", 0 ) == 0 ) {
+		if ( push ) { reply( c.id, "error a push is already going" ); return; }
+		auto p = std::make_unique<Push>();
+		std::string error;
+		if ( !readElf( payload, p->program, error ) ) { reply( c.id, "error " + error ); return; }
+		p->client = c.id;
+		p->name = command.substr( 5 );
+		p->deadline = now + 60000;
+		push = std::move( p );
+		// (the stub takes it; a program is asked to go back to it first)
+		if ( ready && link.peer.role == LUCID_ROLE_STUB ) startUpload( now );
+		else if ( ready && link.peer.role == LUCID_ROLE_PROGRAM ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_EXIT } );
+		return;
+	}
+	if ( command == "status" ) {
+		std::string s = "ok connected=" + std::string( ready ? "1" : "0" );
+		if ( ready ) s += std::string( " role=" ) + roleName( link.peer.role ) + " name=" + link.peer.name + " window=" + std::to_string( link.window ) + " payload=" + std::to_string( link.max_payload );
+		s += " errors=" + std::to_string( link.errors );
+		reply( c.id, s );
+	} else if ( command == "reboot" || command == "exit" ) {
+		if ( !ready ) { reply( c.id, "error no console" ); return; }
+		queue( LUCID_CHANNEL_CONTROL, { (uint8_t) ( command == "reboot" ? LUCID_CONTROL_REBOOT : LUCID_CONTROL_EXIT ) } );
+		reply( c.id, "ok" );
+	} else if ( command == "ping" ) {
+		if ( !ready ) { reply( c.id, "error no console" ); return; }
+		pingClient = c.id;
+		pingSent = now;
+		Writer w;
+		w.u8( LUCID_CONTROL_PING ).u32( now );
+		queue( LUCID_CHANNEL_CONTROL, std::move( w.bytes ) );
+	} else if ( command == "shot" ) {
+		if ( !ready || link.peer.role != LUCID_ROLE_PROGRAM ) { reply( c.id, "error no program to take it" ); return; }
+		shotClient = c.id;
+		shotDeadline = now + 120000;
+		queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_SHOT, 0 } );
+	} else if ( command == "log" ) {
+		c.logStream = true;
+		reply( c.id, "ok" );
+	} else {
+		reply( c.id, "error commands: push <name> <bytes>, status, reboot, exit, ping, shot, log" );
+	}
+}
+
+void Daemon::startUpload( uint32_t now ) {
+	push->uploading = true;
+	push->deadline = now + 600000; // (a 3 MB program at 78 KB/s is under a minute; slower links, longer)
+	for ( auto& m : uploadMessages( push->program, lucid_link_payload( &link ), push->name, true ) ) queue( LUCID_CHANNEL_UPLOAD, std::move( m ) );
+	say( "uploading " + push->name + " (" + std::to_string( push->program.bytes ) + " bytes)" );
+}
+
+void Daemon::finishPush( bool ok, const std::string& text ) {
+	if ( !push ) return;
+	say( std::string( ok ? "pushed " : "push failed: " ) + push->name + ( text.empty() ? "" : ": " + text ) );
+	if ( push->client ) reply( push->client, ( ok ? "ok " : "error " ) + text );
+	push.reset();
+}
+
+void Daemon::checkDeadlines( uint32_t now ) {
+	const auto passed = [now]( uint32_t at ) { return (int32_t) ( now - at ) >= 0; };
+	if ( push && passed( push->deadline ) ) finishPush( false, push->uploading ? "the upload was not answered" : "no stub to take it (reboot the console, or exit the program)" );
+	if ( shotClient && passed( shotDeadline ) ) { reply( shotClient, "error no shot came" ); shotClient = 0; }
+	if ( pingClient && passed( pingSent + 5000 ) ) { reply( pingClient, "error no answer" ); pingClient = 0; }
+}
+
+} // namespace lucid

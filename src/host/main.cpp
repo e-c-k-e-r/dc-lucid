@@ -1,0 +1,154 @@
+// lucid: `serve` is the daemon (it holds the transport); the other commands ask a daemon, here or on another PC, through its control port
+#include "daemon.h"
+#include "platform.h"
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <thread>
+
+using namespace lucid;
+
+static const char* USAGE =
+	"lucid serve <serial device | pty | tcp:host:port> [--baud N] [--root DIR] [--listen HOST] [--ports CONTROL,CONSOLE,GDB] [--log FILE] [--quiet]\n"
+	"lucid [--at HOST:PORT] push PROGRAM.elf     upload a program and run it (a running one is asked to go back to the stub first)\n"
+	"lucid [--at HOST:PORT] status | ping | reboot | exit\n"
+	"lucid [--at HOST:PORT] shot OUT.png         the program's screen\n"
+	"lucid [--at HOST:PORT] log                  its log as it comes\n"
+	"lucid [--at HOST:PORT] console              its console's lines, both ways (the daemon's control port + 1)\n"
+	"  (--at, or LUCID_AT: the daemon's control port, 127.0.0.1:7770 by default; GDB: target remote HOST:7772)\n";
+
+static Daemon* serving = nullptr;
+static void interrupted( int ) { if ( serving ) serving->stop(); }
+
+static int serve( int argc, char** argv ) {
+	if ( argc < 1 ) { std::fputs( USAGE, stderr ); return 2; }
+	Options o;
+	o.transport = argv[0];
+	for ( int i = 1; i < argc; ++i ) {
+		const std::string a = argv[i];
+		const auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+		if ( a == "--baud" ) o.baud = (uint32_t) std::strtoul( value().c_str(), nullptr, 10 );
+		else if ( a == "--root" ) o.root = value();
+		else if ( a == "--listen" ) o.listen = value();
+		else if ( a == "--log" ) o.logFile = value();
+		else if ( a == "--quiet" ) o.echo = false;
+		else if ( a == "--ports" ) {
+			unsigned c = 0, k = 0, g = 0;
+			if ( std::sscanf( value().c_str(), "%u,%u,%u", &c, &k, &g ) != 3 ) { std::fputs( "--ports CONTROL,CONSOLE,GDB\n", stderr ); return 2; }
+			o.controlPort = (uint16_t) c; o.consolePort = (uint16_t) k; o.gdbPort = (uint16_t) g;
+		} else { std::fprintf( stderr, "unknown: %s\n%s", a.c_str(), USAGE ); return 2; }
+	}
+	Daemon daemon( o );
+	std::string error;
+	if ( !daemon.start( error ) ) { std::fprintf( stderr, "lucid: %s\n", error.c_str() ); return 1; }
+	serving = &daemon;
+	std::signal( SIGINT, interrupted );
+	std::signal( SIGTERM, interrupted );
+	daemon.run();
+	serving = nullptr;
+	return 0;
+}
+
+// a line from the daemon (its answer)
+static bool readLine( os::socket_t s, std::string& line ) {
+	line.clear();
+	char c;
+	for ( ;; ) {
+		if ( os::receive( s, &c, 1 ) != 1 ) return false;
+		if ( c == '\n' ) return true;
+		line += c;
+	}
+}
+
+static bool readBytes( os::socket_t s, std::vector<uint8_t>& out, size_t size ) {
+	out.resize( size );
+	size_t at = 0;
+	while ( at < size ) {
+		const long n = os::receive( s, out.data() + at, size - at );
+		if ( n <= 0 ) return false;
+		at += (size_t) n;
+	}
+	return true;
+}
+
+// both ways between a socket and stdin/stdout, until either closes
+static int pipeThrough( os::socket_t s ) {
+	std::thread in( [s] {
+		char buffer[4096];
+		while ( std::fgets( buffer, sizeof( buffer ), stdin ) ) if ( !os::sendAll( s, buffer, std::strlen( buffer ) ) ) break;
+		os::shutdownSocket( s );
+	} );
+	in.detach();
+	char buffer[4096];
+	for ( ;; ) {
+		const long n = os::receive( s, buffer, sizeof( buffer ) );
+		if ( n <= 0 ) break;
+		std::fwrite( buffer, 1, (size_t) n, stdout );
+		std::fflush( stdout );
+	}
+	return 0;
+}
+
+static int ask( const std::string& at, int argc, char** argv ) {
+	std::string host, error;
+	uint16_t port;
+	if ( !os::splitAddress( at, host, port ) ) { std::fprintf( stderr, "lucid: not host:port: %s\n", at.c_str() ); return 2; }
+	const std::string command = argv[0];
+	if ( command == "console" ) ++port;
+	const auto s = os::connectTcp( host, port, error );
+	if ( s == os::BAD_SOCKET ) { std::fprintf( stderr, "lucid: %s (is `lucid serve` running?)\n", error.c_str() ); return 1; }
+	if ( command == "console" ) return pipeThrough( s );
+
+	std::string request = command;
+	std::vector<uint8_t> payload;
+	if ( command == "push" ) {
+		if ( argc < 2 ) { std::fputs( USAGE, stderr ); return 2; }
+		std::ifstream f( argv[1], std::ios::binary );
+		if ( !f ) { std::fprintf( stderr, "lucid: cannot read %s\n", argv[1] ); return 1; }
+		payload.assign( std::istreambuf_iterator<char>( f ), {} );
+		std::string name = argv[1];
+		const size_t slash = name.find_last_of( "/\\" );
+		if ( slash != std::string::npos ) name = name.substr( slash + 1 );
+		request = "push " + name + " " + std::to_string( payload.size() );
+	} else if ( command == "shot" && argc < 2 ) {
+		std::fputs( USAGE, stderr );
+		return 2;
+	}
+	request += "\n";
+	if ( !os::sendAll( s, request.data(), request.size() ) || ( !payload.empty() && !os::sendAll( s, payload.data(), payload.size() ) ) ) {
+		std::fputs( "lucid: the daemon went away\n", stderr );
+		return 1;
+	}
+	std::string line;
+	if ( !readLine( s, line ) ) { std::fputs( "lucid: no answer\n", stderr ); return 1; }
+	if ( command == "log" && line == "ok" ) return pipeThrough( s );
+	if ( command == "shot" && line.rfind( "ok ", 0 ) == 0 ) {
+		std::vector<uint8_t> png;
+		if ( !readBytes( s, png, std::strtoul( line.c_str() + 3, nullptr, 10 ) ) ) { std::fputs( "lucid: the shot was cut short\n", stderr ); return 1; }
+		std::ofstream( argv[1], std::ios::binary ).write( (const char*) png.data(), (std::streamsize) png.size() );
+		std::printf( "%s %s\n", argv[1], line.substr( line.find( ' ', 3 ) + 1 ).c_str() );
+		os::closeSocket( s );
+		return 0;
+	}
+	std::printf( "%s\n", line.c_str() );
+	os::closeSocket( s );
+	return line.rfind( "ok", 0 ) == 0 ? 0 : 1;
+}
+
+int main( int argc, char** argv ) {
+	os::startup();
+#ifndef _WIN32
+	std::signal( SIGPIPE, SIG_IGN );
+#endif
+	std::string at = std::getenv( "LUCID_AT" ) ? std::getenv( "LUCID_AT" ) : "127.0.0.1:7770";
+	int i = 1;
+	if ( i + 1 < argc && std::strcmp( argv[i], "--at" ) == 0 ) { at = argv[i + 1]; i += 2; }
+	if ( i >= argc || std::strcmp( argv[i], "--help" ) == 0 || std::strcmp( argv[i], "-h" ) == 0 ) { std::fputs( USAGE, stderr ); return i >= argc ? 2 : 0; }
+	if ( std::strcmp( argv[i], "serve" ) == 0 ) return serve( argc - i - 1, argv + i + 1 );
+	return ask( at, argc - i, argv + i );
+}

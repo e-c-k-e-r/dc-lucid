@@ -1,0 +1,84 @@
+// What the channels carry (little-endian throughout). A message is the pieces of a channel up to one with LUCID_END.
+//
+// - control: a type byte, then the type's fields
+// - log: text from the console
+// - console: lines both ways, the program's own protocol
+// - file: dcload's syscalls, as requests from the console and replies from the PC
+// - upload: a program, as records written where they say, then run
+// - shot: a header, then the pixels
+// - GDB: the remote protocol's bytes as they are, both ways (KallistiOS's stub frames and acknowledges its own packets; 0x03 alone from the
+//   PC while the program runs: stop it)
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// control
+enum {
+	LUCID_CONTROL_INFO = 1,    // console -> PC: text, "key=value" lines (what runs, its memory, ...)
+	LUCID_CONTROL_REBOOT = 2,  // PC -> console: reboot (the BIOS boots the disc again: its loader)
+	LUCID_CONTROL_EXIT = 3,    // PC -> program: return to the stub, when it next can
+	LUCID_CONTROL_SHOT = 4,    // PC -> program: a screenshot (u8 format wanted: 0 as displayed)
+	LUCID_CONTROL_PING = 5,    // either way: u32 cookie; answered with PONG and the same cookie
+	LUCID_CONTROL_PONG = 6,
+	LUCID_CONTROL_RESULT = 7,  // console -> PC: i32 code (0 good), then text: how an upload or a request ended
+	LUCID_CONTROL_EXITED = 8,  // stub -> PC: i32 the program's exit code
+	LUCID_CONTROL_RUNNING = 9, // stub -> PC: u32 entry: a program was started
+};
+
+// file: a request is u32 id, u8 command (dcload's, below), then its arguments; a reply is u32 id, i32 result, then its data
+enum {
+	LUCID_DCLOAD_READ = 0,        // i32 handle, u32 size -> data (result bytes)
+	LUCID_DCLOAD_WRITE = 1,       // i32 handle, data -> result
+	LUCID_DCLOAD_OPEN = 2,        // i32 flags (newlib's), i32 mode, path -> handle or -1
+	LUCID_DCLOAD_CLOSE = 3,       // i32 handle
+	LUCID_DCLOAD_CREAT = 4,       // i32 mode, path
+	LUCID_DCLOAD_LINK = 5,        // path, 0, path
+	LUCID_DCLOAD_UNLINK = 6,      // path
+	LUCID_DCLOAD_CHDIR = 7,       // path
+	LUCID_DCLOAD_CHMOD = 8,       // i32 mode, path
+	LUCID_DCLOAD_LSEEK = 9,       // i32 handle, i32 offset, i32 whence -> offset
+	LUCID_DCLOAD_FSTAT = 10,      // i32 handle -> a lucid_stat
+	LUCID_DCLOAD_TIME = 11,       // -> seconds since 1970
+	LUCID_DCLOAD_STAT = 12,       // path -> a lucid_stat
+	LUCID_DCLOAD_UTIME = 13,      // i32 has times, i32 access, i32 modified, path
+	LUCID_DCLOAD_ASSIGNWRKMEM = 14,
+	LUCID_DCLOAD_EXIT = 15,
+	LUCID_DCLOAD_OPENDIR = 16,    // path -> handle, 0 for none
+	LUCID_DCLOAD_CLOSEDIR = 17,   // i32 handle
+	LUCID_DCLOAD_READDIR = 18,    // i32 handle -> 1 and a name, 0 at the end
+	LUCID_DCLOAD_GETHOSTINFO = 19,
+	LUCID_DCLOAD_GDBPACKET = 20,
+	LUCID_DCLOAD_REWINDDIR = 21,  // i32 handle
+};
+// newlib's open flags, as the console's programs give them
+enum {
+	LUCID_O_RDONLY = 0x0000,
+	LUCID_O_WRONLY = 0x0001,
+	LUCID_O_RDWR = 0x0002,
+	LUCID_O_APPEND = 0x0008,
+	LUCID_O_CREAT = 0x0200,
+	LUCID_O_TRUNC = 0x0400,
+	LUCID_O_EXCL = 0x0800,
+};
+// a stat as sent: 13 i32s (dev, ino, mode, nlink, uid, gid, rdev, size, atime, mtime, ctime, blksize, blocks)
+#define LUCID_STAT_WORDS 13
+
+// upload: a type byte, then its fields
+enum {
+	LUCID_UPLOAD_BEGIN = 1, // u32 entry, u32 bytes, u32 crc32 (of all DATA bytes in order), u32 flags (LUCID_UPLOAD_RUN), name
+	LUCID_UPLOAD_DATA = 2,  // u32 address, bytes
+	LUCID_UPLOAD_ZERO = 3,  // u32 address, u32 size
+	LUCID_UPLOAD_END = 4,   // checked; RESULT says how it went, and it runs if BEGIN said so
+};
+enum { LUCID_UPLOAD_RUN = 1 };
+
+// shot: u16 width, u16 height, u16 stride (bytes a row), u8 format, u8 0, then the rows
+enum { LUCID_SHOT_RGB565 = 1, LUCID_SHOT_RGB555 = 2, LUCID_SHOT_RGB888 = 3, LUCID_SHOT_XRGB8888 = 4 };
+
+#ifdef __cplusplus
+}
+#endif

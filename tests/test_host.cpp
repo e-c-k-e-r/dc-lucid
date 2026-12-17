@@ -1,0 +1,363 @@
+// the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
+// a push to the stub and through a running program, console lines, GDB's bytes, a shot, the control port's answers
+#include "../src/host/bytes.h"
+#include "../src/host/daemon.h"
+#include "../src/host/platform.h"
+
+#include <lucid/core.h>
+#include <lucid/messages.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace lucid;
+namespace fs = std::filesystem;
+
+static std::atomic<int> failures{ 0 };
+#define CHECK( x ) do { if ( !( x ) ) { std::printf( "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x ); ++failures; } } while ( 0 )
+
+// the console's end: the core over the pty's master, as a stub or a program
+struct FakeConsole {
+	int fd;
+	lucid_link link;
+	uint8_t role = LUCID_ROLE_STUB;
+	uint32_t session = 0x5000;
+	std::map<uint8_t, std::vector<uint8_t>> partial;
+	std::vector<std::vector<uint8_t>> files;    // (replies on the file channel)
+	std::vector<std::vector<uint8_t>> uploads;  // (upload messages)
+	std::vector<uint8_t> console, gdb;
+	std::vector<uint8_t> control;               // (control types received)
+
+	static void onWrite( void* user, const uint8_t* bytes, size_t size ) { (void) !::write( ( (FakeConsole*) user )->fd, bytes, size ); }
+	static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t* data, size_t size ) {
+		auto* f = (FakeConsole*) user;
+		if ( channel == LUCID_CHANNEL_CONSOLE ) { f->console.insert( f->console.end(), data, data + size ); return 0; }
+		if ( channel == LUCID_CHANNEL_GDB ) { f->gdb.insert( f->gdb.end(), data, data + size ); return 0; }
+		auto& m = f->partial[channel];
+		m.insert( m.end(), data, data + size );
+		if ( flags & LUCID_END ) {
+			if ( channel == LUCID_CHANNEL_FILE ) f->files.push_back( m );
+			else if ( channel == LUCID_CHANNEL_UPLOAD ) f->uploads.push_back( m );
+			else if ( channel == LUCID_CHANNEL_CONTROL && !m.empty() ) f->control.push_back( m[0] );
+			m.clear();
+		}
+		return 0;
+	}
+	void start( uint8_t as ) {
+		role = as;
+		++session;
+		partial.clear();
+		lucid_callbacks c{ this, onWrite, onReceive, nullptr };
+		lucid_hello self{};
+		self.role = role;
+		self.session = session;
+		std::snprintf( self.name, sizeof( self.name ), role == LUCID_ROLE_STUB ? "fake stub" : "fake program" );
+		lucid_link_init( &link, &c, &self, 50, os::millis() );
+	}
+	void pump() {
+		uint8_t buffer[4096];
+		const ssize_t n = ::read( fd, buffer, sizeof( buffer ) );
+		const uint32_t now = os::millis();
+		if ( n > 0 ) lucid_link_input( &link, buffer, (size_t) n, now );
+		lucid_link_poll( &link, now );
+	}
+	// a whole message, a frame at a time
+	void send( uint8_t channel, const std::vector<uint8_t>& bytes ) {
+		size_t at = 0;
+		do {
+			while ( !lucid_link_space( &link ) ) { pump(); usleep( 500 ); }
+			const size_t n = std::min( (size_t) lucid_link_payload( &link ), bytes.size() - at );
+			lucid_link_send( &link, channel, at + n == bytes.size() ? LUCID_END : 0, bytes.data() + at, n, os::millis() );
+			at += n;
+		} while ( at < bytes.size() );
+	}
+	template <typename F> bool until( F done, int ms = 5000 ) {
+		const uint32_t end = os::millis() + (uint32_t) ms;
+		while ( !done() ) {
+			if ( (int32_t) ( os::millis() - end ) > 0 ) return false;
+			pump();
+			usleep( 200 );
+		}
+		return true;
+	}
+	// a dcload syscall, answered
+	std::vector<uint8_t> call( const Writer& request ) {
+		files.clear();
+		send( LUCID_CHANNEL_FILE, request.bytes );
+		CHECK( until( [&] { return !files.empty(); } ) );
+		return files.empty() ? std::vector<uint8_t>{} : files.front();
+	}
+};
+
+static int32_t resultOf( const std::vector<uint8_t>& reply ) { Reader r( reply ); r.u32(); return r.i32(); }
+
+// a control port command, and its answer's line
+static std::string command( uint16_t port, const std::string& line, const std::vector<uint8_t>* payload = nullptr, std::vector<uint8_t>* data = nullptr ) {
+	std::string error;
+	const auto s = os::connectTcp( "127.0.0.1", port, error );
+	if ( s == os::BAD_SOCKET ) return "no connection";
+	timeval t{ 20, 0 };
+	setsockopt( (int) s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof( t ) );
+	const std::string out = line + "\n";
+	os::sendAll( s, out.data(), out.size() );
+	if ( payload ) os::sendAll( s, payload->data(), payload->size() );
+	std::string answer;
+	char c;
+	while ( os::receive( s, &c, 1 ) == 1 && c != '\n' ) answer += c;
+	if ( data && answer.rfind( "ok ", 0 ) == 0 ) {
+		data->resize( std::strtoul( answer.c_str() + 3, nullptr, 10 ) );
+		size_t at = 0;
+		while ( at < data->size() ) {
+			const long n = os::receive( s, data->data() + at, data->size() - at );
+			if ( n <= 0 ) break;
+			at += (size_t) n;
+		}
+	}
+	os::closeSocket( s );
+	return answer;
+}
+
+// an SH ELF: code at 0x8c010000, data with .bss at 0x8c020000
+static std::vector<uint8_t> makeElf( std::vector<uint8_t>& code, std::vector<uint8_t>& data ) {
+	code.resize( 3000 );
+	data.resize( 100 );
+	for ( size_t i = 0; i < code.size(); ++i ) code[i] = (uint8_t) ( i * 7 );
+	for ( size_t i = 0; i < data.size(); ++i ) data[i] = (uint8_t) ( 200 + i );
+	Writer w;
+	w.u8( 0x7F ).text( "ELF" ).u8( 1 ).u8( 1 ).u8( 1 ).u8( 0 ).raw( "\0\0\0\0\0\0\0\0", 8 );
+	w.u16( 2 ).u16( 42 ).u32( 1 ).u32( 0x8c010000 ).u32( 52 ).u32( 0 ).u32( 0 ).u16( 52 ).u16( 32 ).u16( 2 ).u16( 40 ).u16( 0 ).u16( 0 );
+	const uint32_t at = 52 + 64;
+	w.u32( 1 ).u32( at ).u32( 0x8c010000 ).u32( 0x8c010000 ).u32( 3000 ).u32( 3000 ).u32( 5 ).u32( 4 );
+	w.u32( 1 ).u32( at + 3000 ).u32( 0x8c020000 ).u32( 0x8c020000 ).u32( 100 ).u32( 400 ).u32( 6 ).u32( 4 );
+	w.raw( code.data(), code.size() ).raw( data.data(), data.size() );
+	return w.bytes;
+}
+
+// the stub's side of an upload: what it was given, checked
+static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const std::vector<uint8_t>& data ) {
+	if ( !f.until( [&] { return !f.uploads.empty() && f.uploads.back()[0] == LUCID_UPLOAD_END; }, 10000 ) ) return false;
+	std::map<uint32_t, uint8_t> memory;
+	uint32_t entry = 0, crc = 0, expected = 0, zeroAt = 0, zeroSize = 0;
+	for ( auto& m : f.uploads ) {
+		Reader r( m );
+		switch ( r.u8() ) {
+			case LUCID_UPLOAD_BEGIN: entry = r.u32(); r.u32(); expected = r.u32(); break;
+			case LUCID_UPLOAD_DATA: {
+				const uint32_t address = r.u32();
+				crc = lucid_crc32( crc, r.here(), r.left() );
+				for ( size_t i = 0; i < r.left(); ++i ) memory[address + (uint32_t) i] = r.here()[i];
+			} break;
+			case LUCID_UPLOAD_ZERO: zeroAt = r.u32(); zeroSize = r.u32(); break;
+		}
+	}
+	bool ok = entry == 0x8c010000 && crc == expected && zeroAt == 0x8c020000 + 100 && zeroSize == 300;
+	for ( size_t i = 0; i < code.size(); ++i ) ok = ok && memory[0x8c010000 + (uint32_t) i] == code[i];
+	for ( size_t i = 0; i < data.size(); ++i ) ok = ok && memory[0x8c020000 + (uint32_t) i] == data[i];
+	Writer result;
+	result.u8( LUCID_CONTROL_RESULT ).i32( ok ? 0 : 1 ).text( ok ? "loaded" : "bad" );
+	f.uploads.clear();
+	f.send( LUCID_CHANNEL_CONTROL, result.bytes );
+	return ok;
+}
+
+int main() {
+	os::startup();
+	const fs::path root = fs::temp_directory_path() / ( "lucid_test_" + std::to_string( getpid() ) );
+	fs::create_directories( root / "sub" );
+	std::ofstream( root / "hello.txt" ) << "hi there";
+	const fs::path logPath = root.string() + ".log";
+
+	// the pty: the daemon has its slave as a serial port, the fake console its master
+	const int master = posix_openpt( O_RDWR | O_NOCTTY );
+	grantpt( master );
+	unlockpt( master );
+	fcntl( master, F_SETFL, O_NONBLOCK );
+	Options o;
+	o.transport = ptsname( master );
+	o.root = root.string();
+	o.controlPort = o.consolePort = o.gdbPort = 0;
+	o.echo = false;
+	o.logFile = logPath.string();
+	o.rto = 50;
+	Daemon daemon( o );
+	std::string error;
+	if ( !daemon.start( error ) ) { std::printf( "FAIL start: %s\n", error.c_str() ); return 1; }
+	std::thread running( [&] { daemon.run(); } );
+
+	FakeConsole f;
+	f.fd = master;
+	f.start( LUCID_ROLE_STUB );
+	CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+	CHECK( f.link.peer.role == LUCID_ROLE_HOST );
+
+	// the log, and the program's output through dcload
+	f.send( LUCID_CHANNEL_LOG, std::vector<uint8_t>( { 'l', 'o', 'g', '\n' } ) );
+	{
+		Writer w;
+		w.u32( 1 ).u8( LUCID_DCLOAD_WRITE ).i32( 1 ).text( "stdout\n" );
+		CHECK( resultOf( f.call( w ) ) == 7 );
+	}
+	// files: read one, list a directory, write one, stat, and not past the root
+	int32_t handle;
+	{
+		Writer w;
+		w.u32( 2 ).u8( LUCID_DCLOAD_OPEN ).i32( LUCID_O_RDONLY ).i32( 0 ).text( "/hello.txt" ).u8( 0 );
+		handle = resultOf( f.call( w ) );
+		CHECK( handle >= 3 );
+		Writer r;
+		r.u32( 3 ).u8( LUCID_DCLOAD_READ ).i32( handle ).u32( 100 );
+		const auto reply = f.call( r );
+		CHECK( resultOf( reply ) == 8 && reply.size() == 16 && std::memcmp( reply.data() + 8, "hi there", 8 ) == 0 );
+		Writer s;
+		s.u32( 4 ).u8( LUCID_DCLOAD_FSTAT ).i32( handle );
+		const auto stat = f.call( s );
+		Reader sr( stat );
+		sr.u32();
+		CHECK( sr.i32() == 0 );
+		for ( int i = 0; i < 7; ++i ) sr.i32();
+		CHECK( sr.i32() == 8 ); // (st_size)
+		Writer c;
+		c.u32( 5 ).u8( LUCID_DCLOAD_CLOSE ).i32( handle );
+		CHECK( resultOf( f.call( c ) ) == 0 );
+	}
+	{
+		Writer w;
+		w.u32( 6 ).u8( LUCID_DCLOAD_OPENDIR ).text( "/" ).u8( 0 );
+		const int32_t dir = resultOf( f.call( w ) );
+		CHECK( dir > 0 );
+		std::vector<std::string> names;
+		for ( int i = 0; i < 10; ++i ) {
+			Writer r;
+			r.u32( 7 ).u8( LUCID_DCLOAD_READDIR ).i32( dir );
+			const auto reply = f.call( r );
+			if ( resultOf( reply ) != 1 ) break;
+			names.emplace_back( reply.begin() + 8, reply.end() );
+		}
+		CHECK( std::find( names.begin(), names.end(), "hello.txt" ) != names.end() );
+		CHECK( std::find( names.begin(), names.end(), "sub" ) != names.end() );
+	}
+	{
+		Writer w;
+		w.u32( 8 ).u8( LUCID_DCLOAD_OPEN ).i32( LUCID_O_WRONLY | LUCID_O_CREAT | LUCID_O_TRUNC ).i32( 0644 ).text( "/sub/out.txt" ).u8( 0 );
+		handle = resultOf( f.call( w ) );
+		Writer d;
+		d.u32( 9 ).u8( LUCID_DCLOAD_WRITE ).i32( handle ).text( "written" );
+		CHECK( resultOf( f.call( d ) ) == 7 );
+		Writer c;
+		c.u32( 10 ).u8( LUCID_DCLOAD_CLOSE ).i32( handle );
+		f.call( c );
+		std::ifstream in( root / "sub" / "out.txt" );
+		std::string text;
+		in >> text;
+		CHECK( text == "written" );
+	}
+	for ( const char* outside : { "/../outside.txt", "../../etc/passwd", "/sub/../../x" } ) {
+		Writer w;
+		w.u32( 11 ).u8( LUCID_DCLOAD_OPEN ).i32( LUCID_O_RDONLY ).i32( 0 ).text( outside ).u8( 0 );
+		CHECK( resultOf( f.call( w ) ) == -1 );
+	}
+
+	// the control port
+	std::string status = command( daemon.boundControl, "status" );
+	CHECK( status.find( "connected=1" ) != std::string::npos && status.find( "role=stub" ) != std::string::npos );
+
+	// a push to the stub, answered while the command waits
+	std::vector<uint8_t> code, data;
+	const auto elf = makeElf( code, data );
+	std::atomic<bool> stop{ false };
+	std::atomic<bool> loaded{ false };
+	std::thread stub( [&] { loaded = takeUpload( f, code, data ); f.until( [&] { return stop.load(); }, 3000 ); } );
+	std::string answer = command( daemon.boundControl, "push test.elf " + std::to_string( elf.size() ), &elf );
+	stop = true;
+	stub.join();
+	CHECK( loaded );
+	CHECK( answer == "ok loaded" );
+
+	// a push while a program runs: it is asked to go back to the stub, which takes it
+	f.start( LUCID_ROLE_PROGRAM );
+	CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+	f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=program" ) != std::string::npos; } );
+	stop = false;
+	loaded = false;
+	f.control.clear();
+	stub = std::thread( [&] {
+		if ( !f.until( [&] { return std::find( f.control.begin(), f.control.end(), LUCID_CONTROL_EXIT ) != f.control.end(); } ) ) return;
+		f.start( LUCID_ROLE_STUB );
+		loaded = takeUpload( f, code, data );
+		f.until( [&] { return stop.load(); }, 3000 );
+	} );
+	answer = command( daemon.boundControl, "push again.elf " + std::to_string( elf.size() ), &elf );
+	stop = true;
+	stub.join();
+	CHECK( loaded );
+	CHECK( answer == "ok loaded" );
+
+	// a shot from a program
+	f.start( LUCID_ROLE_PROGRAM );
+	f.until( [&] { return lucid_link_ready( &f.link ); } );
+	f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=program" ) != std::string::npos; } );
+	f.control.clear();
+	stop = false;
+	stub = std::thread( [&] {
+		if ( !f.until( [&] { return std::find( f.control.begin(), f.control.end(), LUCID_CONTROL_SHOT ) != f.control.end(); } ) ) return;
+		Writer shot;
+		shot.u16( 4 ).u16( 2 ).u16( 8 ).u8( LUCID_SHOT_RGB565 ).u8( 0 );
+		for ( int i = 0; i < 8; ++i ) shot.u16( i % 2 ? 0xF800 : 0x07E0 );
+		f.send( LUCID_CHANNEL_SHOT, shot.bytes );
+		f.until( [&] { return stop.load(); }, 3000 );
+	} );
+	std::vector<uint8_t> png;
+	answer = command( daemon.boundControl, "shot", nullptr, &png );
+	stop = true;
+	stub.join();
+	CHECK( answer.rfind( "ok ", 0 ) == 0 && answer.find( "4x2" ) != std::string::npos );
+	CHECK( png.size() > 8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G' );
+
+	// console lines and GDB's bytes, both ways
+	{
+		const auto console = os::connectTcp( "127.0.0.1", daemon.boundConsole, error );
+		const auto gdb = os::connectTcp( "127.0.0.1", daemon.boundGdb, error );
+		timeval t{ 5, 0 };
+		setsockopt( (int) console, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof( t ) );
+		setsockopt( (int) gdb, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof( t ) );
+		os::sendAll( console, "status\n", 7 );
+		os::sendAll( gdb, "$g#67", 5 );
+		CHECK( f.until( [&] { return f.console.size() == 7 && f.gdb.size() == 5; } ) );
+		CHECK( std::string( f.console.begin(), f.console.end() ) == "status\n" );
+		CHECK( std::string( f.gdb.begin(), f.gdb.end() ) == "$g#67" );
+		const std::string line = "#1 {\"ok\":true}\n";
+		f.send( LUCID_CHANNEL_CONSOLE, std::vector<uint8_t>( line.begin(), line.end() ) );
+		f.send( LUCID_CHANNEL_GDB, std::vector<uint8_t>( { '+', '$', 'O', 'K', '#', '9', 'a' } ) );
+		std::string got, gotGdb;
+		char buffer[256];
+		std::thread pumping( [&] { f.until( [&] { return stop.load(); }, 3000 ); } );
+		stop = false;
+		while ( got.size() < line.size() ) { const long n = os::receive( console, buffer, sizeof( buffer ) ); if ( n <= 0 ) break; got.append( buffer, (size_t) n ); }
+		while ( gotGdb.size() < 7 ) { const long n = os::receive( gdb, buffer, sizeof( buffer ) ); if ( n <= 0 ) break; gotGdb.append( buffer, (size_t) n ); }
+		stop = true;
+		pumping.join();
+		CHECK( got == line );
+		CHECK( gotGdb == "+$OK#9a" );
+		os::closeSocket( console );
+		os::closeSocket( gdb );
+	}
+
+	daemon.stop();
+	running.join();
+	std::ifstream logged( logPath );
+	const std::string text( ( std::istreambuf_iterator<char>( logged ) ), std::istreambuf_iterator<char>() );
+	CHECK( text == "log\nstdout\n" );
+	fs::remove_all( root );
+	fs::remove( logPath );
+	std::printf( failures ? "%d FAILED\n" : "all passed\n", failures.load() );
+	return failures ? 1 : 0;
+}

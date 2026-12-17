@@ -1,0 +1,124 @@
+// the PC's end: the transport to the console, the link over it, and what is offered on TCP: a control port (push, reboot, exit, status,
+// ping, shot, log), the console's lines, GDB. Files under a root answer the console's dcload syscalls
+#pragma once
+
+#include "files.h"
+#include "platform.h"
+#include "program.h"
+
+#include <lucid/core.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace lucid {
+
+struct Options {
+	std::string transport;     // a serial device, a pty, or tcp:host:port
+	uint32_t baud = 781250;
+	std::string root = ".";    // what the console's /pc is
+	std::string listen = "127.0.0.1";
+	uint16_t controlPort = 7770, consolePort = 7771, gdbPort = 7772; // (0: any, for tests)
+	std::string logFile;
+	bool echo = true;          // the console's log on stdout
+	uint32_t rto = 250;        // ms before frames are sent again
+};
+
+class Daemon {
+public:
+	explicit Daemon( Options options );
+	~Daemon();
+	bool start( std::string& error );
+	// until stop()
+	void run();
+	void stop();
+	uint16_t boundControl = 0, boundConsole = 0, boundGdb = 0;
+
+private:
+	enum class Endpoint { Control, Console, Gdb };
+	struct Client {
+		int id;
+		Endpoint endpoint;
+		os::socket_t socket;
+		std::thread reader;
+		std::string line;           // (control: what came of a line)
+		size_t expecting = 0;       // (control: bytes still to come after a command, and the command)
+		std::vector<uint8_t> payload;
+		std::string command;
+		bool logStream = false;
+	};
+	struct Event {
+		enum Kind { Bytes, TransportGone, Accept, ClientBytes, ClientGone } kind;
+		int client = -1;
+		Endpoint endpoint = Endpoint::Control;
+		os::socket_t socket = os::BAD_SOCKET;
+		std::vector<uint8_t> bytes;
+	};
+	struct Outgoing { std::vector<uint8_t> bytes; size_t at = 0; };
+
+	Options options;
+	FileServer files;
+	lucid_link link;
+	std::atomic<bool> running{ false };
+	uint32_t session = 0;
+
+	std::mutex eventsMutex;
+	std::condition_variable eventsWake;
+	std::deque<Event> events;
+	void post( Event event );
+
+	std::mutex transportMutex;
+	std::unique_ptr<Transport> transport;
+	std::thread transportThread;
+	void readTransport();
+
+	os::socket_t listeners[3] = { os::BAD_SOCKET, os::BAD_SOCKET, os::BAD_SOCKET };
+	std::thread acceptors[3];
+	std::map<int, std::unique_ptr<Client>> clients;
+	int nextClient = 1;
+
+	// what goes to the console, a queue a channel, a frame from each in turn
+	std::map<uint8_t, std::deque<Outgoing>> outgoing;
+	uint8_t turn = 0;
+	void queue( uint8_t channel, std::vector<uint8_t> bytes );
+	void pump( uint32_t now );
+	// what came of a message on a channel
+	std::map<uint8_t, std::vector<uint8_t>> incoming;
+
+	// what is waited for
+	struct Push { int client = 0; Program program; std::string name; bool uploading = false; uint32_t deadline = 0; };
+	std::unique_ptr<Push> push;
+	int shotClient = 0, pingClient = 0;
+	uint32_t pingSent = 0, shotDeadline = 0;
+	std::vector<uint8_t> pendingFile; // (a read of the console's input, waiting for it)
+	std::vector<uint8_t> typed;
+
+	void onEvent( Event& event, uint32_t now );
+	void onControlLine( Client& client, const std::string& line, uint32_t now );
+	void onControlCommand( Client& client, const std::string& command, std::vector<uint8_t> payload, uint32_t now );
+	void startUpload( uint32_t now );
+	void finishPush( bool ok, const std::string& text );
+	void reply( int client, const std::string& text, const std::vector<uint8_t>* data = nullptr );
+	void dropClient( int id );
+	void log( const uint8_t* data, size_t size );
+	void say( const std::string& text );
+	void checkDeadlines( uint32_t now );
+
+	// the link's
+	static void onWrite( void* user, const uint8_t* bytes, size_t size );
+	static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t* data, size_t size );
+	static void onSession( void* user, const lucid_hello* peer );
+	void receive( uint8_t channel, uint8_t flags, const uint8_t* data, size_t size );
+	void message( uint8_t channel, std::vector<uint8_t> bytes );
+	void sessionStarted( const lucid_hello& peer );
+	FILE* logFile = nullptr;
+};
+
+} // namespace lucid
