@@ -206,7 +206,6 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			upload.flags = get32( m + 13 );
 			const size_t name = size > 17 ? ( size - 17 < sizeof( upload.name ) - 1 ? size - 17 : sizeof( upload.name ) - 1 ) : 0;
 			memcpy( upload.name, m + 17, name );
-			purgeCaches(); // (what the last program left in the cache is written back before it is written over)
 		} break;
 		case LUCID_UPLOAD_DATA: {
 			if ( !upload.active || size < 5 ) break;
@@ -558,7 +557,7 @@ void lucid_stub_main( void ) {
 
 // back from a program: the port as the stub left it, and a new session (a lucid program had its own on the same port)
 void lucid_stub_after( int code ) {
-	purgeCaches(); // (as they were counted with, whatever the program left)
+	purgeCaches(); // (as they were counted with, whatever the program left; and what it left written back before an upload writes over it)
 	running = 0;
 	scif_init( LUCID_BAUD );
 	ringHead = ringTail = 0;
