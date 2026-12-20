@@ -313,6 +313,12 @@ void Daemon::log( const uint8_t* data, size_t size ) {
 	if ( options.echo ) { std::fwrite( data, 1, size, stdout ); std::fflush( stdout ); }
 	if ( logFile ) { std::fwrite( data, 1, size, logFile ); std::fflush( logFile ); }
 	for ( auto& [ id, c ] : clients ) if ( c->logStream ) os::sendAll( c->socket, data, size );
+	// (the last 16 KB or so, from a line's start)
+	recent.append( (const char*) data, size );
+	if ( recent.size() > 16384 ) {
+		const size_t line = recent.find( '\n', recent.size() - 16384 );
+		recent.erase( 0, line == std::string::npos ? recent.size() - 16384 : line + 1 );
+	}
 }
 
 void Daemon::reply( int client, const std::string& text, const std::vector<uint8_t>* data ) {
@@ -462,8 +468,9 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		shotDeadline = now + 120000;
 		queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_SHOT, 0 } );
 	} else if ( command == "log" ) {
-		c.logStream = true;
 		reply( c.id, "ok" );
+		os::sendAll( c.socket, recent.data(), recent.size() );
+		c.logStream = true;
 	} else {
 		reply( c.id, "error commands: push <name> <bytes>, status, reboot, exit, ping, shot, log" );
 	}

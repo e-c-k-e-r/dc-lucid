@@ -18,7 +18,7 @@ static const char* USAGE =
 	"lucid [--at HOST:PORT] push PROGRAM.elf     upload a program and run it (a running one is asked to go back to the stub first)\n"
 	"lucid [--at HOST:PORT] status | ping | reboot | exit\n"
 	"lucid [--at HOST:PORT] shot OUT.png         the program's screen\n"
-	"lucid [--at HOST:PORT] log                  its log as it comes\n"
+	"lucid [--at HOST:PORT] log                  its log: the last 16 KB of it, then as it comes\n"
 	"lucid [--at HOST:PORT] console              its console's lines, both ways (the daemon's control port + 1)\n"
 	"  (--at, before or after the command, or LUCID_AT: the daemon's control port, 127.0.0.1:7770 by default; GDB: target remote HOST:7772)\n";
 

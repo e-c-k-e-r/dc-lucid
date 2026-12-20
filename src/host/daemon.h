@@ -120,6 +120,7 @@ private:
 	void message( uint8_t channel, std::vector<uint8_t> bytes );
 	void sessionStarted( const lucid_hello& peer );
 	FILE* logFile = nullptr;
+	std::string recent; // (the log's last lines, for a client that comes after them)
 };
 
 } // namespace lucid

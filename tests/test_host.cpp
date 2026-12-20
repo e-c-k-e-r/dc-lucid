@@ -298,6 +298,21 @@ int main() {
 		w.u32( 1 ).u8( LUCID_DCLOAD_WRITE ).i32( 1 ).text( "stdout\n" );
 		CHECK( resultOf( f.call( w ) ) == 7 );
 	}
+	// (a log client that comes after: what was said before it, then what comes)
+	{
+		std::string error;
+		const auto s = os::connectTcp( "127.0.0.1", daemon.boundControl, error );
+		timeval t{ 5, 0 };
+		setsockopt( (int) s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof( t ) );
+		os::sendAll( s, "log\n", 4 );
+		std::string got;
+		char c;
+		while ( got.size() < 14 && os::receive( s, &c, 1 ) == 1 ) got += c;
+		f.send( LUCID_CHANNEL_LOG, std::vector<uint8_t>( { 'm', 'o', 'r', 'e', '\n' } ) );
+		while ( got.size() < 19 && os::receive( s, &c, 1 ) == 1 ) got += c;
+		CHECK( got == "ok\nlog\nstdout\nmore\n" );
+		os::closeSocket( s );
+	}
 	// files: read one, list a directory, write one, stat, and not past the root
 	int32_t handle;
 	{
@@ -451,7 +466,7 @@ int main() {
 	running.join();
 	std::ifstream logged( logPath );
 	const std::string text( ( std::istreambuf_iterator<char>( logged ) ), std::istreambuf_iterator<char>() );
-	CHECK( text == "log\nstdout\n" );
+	CHECK( text == "log\nstdout\nmore\n" );
 	fs::remove_all( root );
 	fs::remove( logPath );
 	std::printf( failures ? "%d FAILED\n" : "all passed\n", failures.load() );
