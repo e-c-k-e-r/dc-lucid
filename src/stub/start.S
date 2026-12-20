@@ -39,8 +39,8 @@ _lucid_restart:
 4:	bra	4b
 	nop
 
-! every operand cache line written back and invalidated, then the instruction cache invalidated: called at its P2 (uncached) address, as
-! the cache's registers and arrays are only touched from there
+! every operand cache line written back and invalidated, then both caches invalidated and on as KallistiOS has them (the BIOS leaves them off:
+! the stub too slow for the FIFO): called at its P2 (uncached) address, as the cache's registers and arrays are only touched from there
 	.global _lucid_cache_purge
 	.align	2
 _lucid_cache_purge:
@@ -52,9 +52,7 @@ _lucid_cache_purge:
 	dt	r2
 	bf	5b
 	mov.l	ccr, r1
-	mov.l	@r1, r0
-	mov.l	ccr_ici, r2
-	or	r2, r0
+	mov.l	ccr_on, r0
 	mov.l	r0, @r1
 	nop
 	nop
@@ -77,4 +75,4 @@ after_address:	.long	_lucid_stub_after
 oc_array:	.long	0xf4000000
 oc_lines:	.long	512
 ccr:		.long	0xff00001c
-ccr_ici:	.long	0x00000800
+ccr_on:		.long	0x0000090d	! (ICI | ICE | OCI | CB | OCE: KallistiOS's CCR_DEFAULT)

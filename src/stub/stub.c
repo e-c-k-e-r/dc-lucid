@@ -485,6 +485,7 @@ static void calibrate( void ) {
 }
 
 void lucid_stub_main( void ) {
+	purgeCaches(); // (the caches on: the clock is counted against how fast the loop goes with them)
 	scif_init( LUCID_BAUD );
 	calibrate();
 	startLink();
@@ -493,6 +494,7 @@ void lucid_stub_main( void ) {
 
 // back from a program: the port as the stub left it, and a new session (a lucid program had its own on the same port)
 void lucid_stub_after( int code ) {
+	purgeCaches(); // (as they were counted with, whatever the program left)
 	running = 0;
 	scif_init( LUCID_BAUD );
 	ringHead = ringTail = 0;
