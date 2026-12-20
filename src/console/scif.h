@@ -26,23 +26,23 @@
 // the peripheral clock the baud is divided from
 #define SCIF_CLOCK 50000000u
 
-// what the baud divider gives: 50 MHz / (32 (N + 1)); 781,250 and 1,562,500 exactly
-static inline uint32_t scif_baud_of( uint32_t baud ) {
+// the baud divider (BRR, N) for the nearest baud: 50 MHz / (32 (N + 1)); 781,250 and 1,562,500 exactly
+static inline uint8_t scif_divider( uint32_t baud ) {
 	uint32_t n = ( SCIF_CLOCK + 16u * baud ) / ( 32u * baud );
 	if ( n < 1 ) n = 1;
 	if ( n > 256 ) n = 256;
-	return SCIF_CLOCK / ( 32u * n );
+	return (uint8_t) ( n - 1 );
 }
 
-// 8N1 at the nearest baud, both FIFOs empty, no interrupts, no flow control
-static inline void scif_init( uint32_t baud ) {
+// what the baud divider gives
+static inline uint32_t scif_baud_of( uint32_t baud ) { return SCIF_CLOCK / ( 32u * ( scif_divider( baud ) + 1u ) ); }
+
+// 8N1 at a divider, both FIFOs empty, no interrupts, no flow control
+static inline void scif_start( uint8_t divider ) {
 	SCIF_SCR = 0;
 	SCIF_FCR = 0x06; // (both FIFOs reset)
 	SCIF_SMR = 0;    // (8 bits, no parity, 1 stop, the clock undivided)
-	uint32_t n = ( SCIF_CLOCK + 16u * baud ) / ( 32u * baud );
-	if ( n < 1 ) n = 1;
-	if ( n > 256 ) n = 256;
-	SCIF_BRR = (uint8_t) ( n - 1 );
+	SCIF_BRR = divider;
 	// (a bit's time before it is used: well over one at any baud)
 	for ( volatile int i = 0; i < 20000; ++i ) {}
 	SCIF_FCR = 0x00; // (receive trigger at 1 byte, transmit at 8, no modem control)
@@ -53,6 +53,8 @@ static inline void scif_init( uint32_t baud ) {
 	SCIF_LSR = 0;
 	SCIF_SCR = 0x30; // (transmit and receive on)
 }
+
+static inline void scif_init( uint32_t baud ) { scif_start( scif_divider( baud ) ); }
 
 // bytes lost: the receive FIFO full when they came
 static uint32_t scif_overruns = 0;

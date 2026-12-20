@@ -29,7 +29,7 @@ add_library( lucid::core ALIAS lucid_core )
 # the console's stub and its loader: no OS, so the compiler itself (not KallistiOS's wrapper, which adds its libraries and start), its
 # headers for their types only
 if ( LUCID_CONSOLE )
-	set( LUCID_BAUD 781250 CACHE STRING "the console's baud (781250 and 1562500 are exact)" )
+	set( LUCID_BAUD 781250 CACHE STRING "the stub's baud, and so its disc's and its programs' (781250 and 1562500 are exact)" )
 	set( SH_GCC ${KOS_CC_BASE}/bin/sh-elf-gcc )
 	set( SH_OBJCOPY ${KOS_CC_BASE}/bin/sh-elf-objcopy )
 	set( BARE_FLAGS -ml -m4-single -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-PIC -fno-PIE -Wall -Wextra -Wno-unused-parameter -Wno-type-limits
@@ -49,7 +49,6 @@ if ( LUCID_CONSOLE )
 	# lucid in a KallistiOS program: liblucid.a (the core in it), for the programs that want the link while they run
 	add_library( lucid STATIC src/console/lucid.c src/core/framing.c src/core/link.c )
 	target_include_directories( lucid PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> )
-	target_compile_definitions( lucid PRIVATE LUCID_BAUD=${LUCID_BAUD} )
 	target_compile_options( lucid PRIVATE -Wall -Wextra -Wno-unused-parameter )
 	install( TARGETS lucid ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} )
 	install( FILES include/lucid/lucid.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/lucid )

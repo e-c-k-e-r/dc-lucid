@@ -19,10 +19,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef LUCID_BAUD
-#define LUCID_BAUD 781250
-#endif
-
 // a ring of bytes, one reader and one writer (more writers: under irq_disable)
 typedef struct { uint8_t* data; uint32_t size, head, tail; } ring_t;
 static inline uint32_t ringUsed( const ring_t* r ) { return ( r->head - r->tail ) & ( r->size - 1 ); }
@@ -483,7 +479,7 @@ int lucid_init( const char* name ) {
 	turnsPerMs = turns / 10 ? turns / 10 : 1;
 
 	const irq_mask_t old = irq_disable();
-	scif_init( LUCID_BAUD );
+	scif_start( SCIF_BRR ); // (at the stub's divider: the baud is its disc's)
 	SCIF_FCR = 0x80; // (receive interrupt at 8 bytes, or when what came waits; transmit at 8 left)
 	irq_set_handler( EXC_SCIF_RXI, onReceiveIrq, NULL );
 	irq_set_handler( EXC_SCIF_ERI, onReceiveIrq, NULL );
