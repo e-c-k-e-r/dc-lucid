@@ -31,10 +31,42 @@ static uint32_t session = 0;
 #define CACHED( a ) ( ( a ) | 0x80000000u )
 static void purgeCaches( void ) { ( (void ( * )( void )) UNCACHED( ( (uint32_t) &lucid_cache_purge ) & 0x1FFFFFFFu ) )(); }
 
-// a millisecond clock from how often the idle loop goes round, counted against TMU2 once at the start (the timers are a program's while it runs)
-static uint32_t perMs = 1000, sub = 0, ms = 0;
+// a millisecond clock from TMU2 counting down at a quarter of the peripheral clock (12,500 a millisecond): the stub's own, free, while it
+// is in charge; KallistiOS's while a program runs, only read: what passed between two looks, its reload allowed for (a reload that
+// changed, a program's start: looked at again from there; a second at most a look). Stopped, or on another clock (a program's doing):
+// the turns of the loop, counted against TMU2 at the start
+#define TSTR ( *(volatile uint8_t*) 0xFFD80004u )
+#define TCOR2 ( *(volatile uint32_t*) 0xFFD80020u )
+#define TCNT2 ( *(volatile uint32_t*) 0xFFD80024u )
+#define TCR2 ( *(volatile uint16_t*) 0xFFD80028u )
+static uint32_t perMs = 1000, sub = 0, ms = 0, lastCount = 0, lastReload = 0, ticks = 0;
 static inline void tick( void ) {
-	if ( ++sub >= perMs ) { sub = 0; ++ms; }
+	if ( !( TSTR & 4 ) || ( TCR2 & 7 ) ) {
+		if ( ++sub >= perMs ) { sub = 0; ++ms; }
+		return;
+	}
+	const uint32_t count = TCNT2, reload = TCOR2;
+	if ( reload == lastReload && count <= reload ) {
+		const uint32_t passed = count <= lastCount ? lastCount - count : lastCount + ( reload - count ) + 1;
+		ticks += passed < 12500000u ? passed : 12500000u;
+		if ( ticks >= 12500u ) {
+			ms += ticks / 12500u;
+			ticks %= 12500u;
+		}
+	}
+	lastCount = count;
+	lastReload = reload;
+}
+
+// TMU2 the stub's: free, from all ones
+static void startClock( void ) {
+	TSTR &= (uint8_t) ~4;
+	TCR2 = 0;
+	TCOR2 = 0xFFFFFFFFu;
+	TCNT2 = 0xFFFFFFFFu;
+	TSTR |= 4;
+	lastCount = TCNT2;
+	lastReload = TCOR2;
 }
 
 // what was received and not yet taken (the FIFO holds 16 bytes): more than a window's frames, which wait here whole when unpacking is slower
@@ -602,28 +634,20 @@ static void loop( void ) {
 static uint32_t seed( void ) {
 	// (the RTC's seconds and the timer: another each start)
 	const uint32_t rtc = ( *(volatile uint32_t*) 0xA0710000u << 16 ) | ( *(volatile uint32_t*) 0xA0710004u & 0xFFFF );
-	return rtc ^ ( *(volatile uint32_t*) 0xFFD80024u );
+	return rtc ^ TCNT2;
 }
 
-// TMU2 at a quarter of the peripheral clock (12,500 a millisecond): how often the idle loop goes round in 20 ms
+// the stub's clock started, and how often the idle loop goes round in 20 ms of it (the clock when TMU2 can't be)
 static void calibrate( void ) {
-	volatile uint8_t* tstr = (volatile uint8_t*) 0xFFD80004u;
-	volatile uint32_t* tcor = (volatile uint32_t*) 0xFFD80020u;
-	volatile uint32_t* tcnt = (volatile uint32_t*) 0xFFD80024u;
-	volatile uint16_t* tcr = (volatile uint16_t*) 0xFFD80028u;
-	*tstr &= (uint8_t) ~4;
-	*tcr = 0;
-	*tcor = 0xFFFFFFFFu;
-	*tcnt = 0xFFFFFFFFu;
-	*tstr |= 4;
+	startClock();
 	uint32_t turns = 0;
-	while ( 0xFFFFFFFFu - *tcnt < 12500u * 20 ) {
+	while ( 0xFFFFFFFFu - TCNT2 < 12500u * 20 ) {
 		drainReceive();
 		++turns;
 	}
 	session = seed() << 8;
-	*tstr &= (uint8_t) ~4;
 	perMs = turns / 20 ? turns / 20 : 1;
+	lastCount = TCNT2;
 }
 
 void lucid_stub_main( void ) {
@@ -640,6 +664,7 @@ void lucid_stub_after( int code ) {
 	purgeCaches(); // (as they were counted with, whatever the program left; and what it left written back before an upload writes over it)
 	running = 0;
 	scif_init( LUCID_BAUD );
+	startClock();
 	ringHead = ringTail = 0;
 	gdbHead = gdbTail = 0;
 	program.state = PROGRAM_EXITED;
