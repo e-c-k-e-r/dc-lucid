@@ -238,10 +238,10 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			}
 		} break;
 		case LUCID_UPLOAD_PACKED: {
-			if ( !upload.active || size < 10 ) break;
+			if ( !upload.active || size < 14 ) break;
 			const uint32_t address = get32( m + 2 ), n = get32( m + 6 );
 			if ( !inRam( address, n ) ) { upload.bad = 1; break; }
-			lucid_unpack_begin( &unpack, m[1], (uint8_t*) CACHED( address & 0x1FFFFFFFu ), n );
+			lucid_unpack_begin( &unpack, m[1], (uint8_t*) CACHED( address & 0x1FFFFFFFu ), n, get32( m + 10 ) );
 		} break;
 		case LUCID_UPLOAD_MORE: {
 			if ( !upload.active ) break;

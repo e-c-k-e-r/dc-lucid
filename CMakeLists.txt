@@ -35,11 +35,13 @@ if ( LUCID_CONSOLE )
 	set( BARE_FLAGS -ml -m4-single -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-PIC -fno-PIE -Wall -Wextra -Wno-unused-parameter -Wno-type-limits
 		-DLUCID_MAX_WINDOW=4 -DLUCID_BAUD=${LUCID_BAUD} -D__DREAMCAST__ -D_arch_dreamcast=1 -D_arch_sub_pristine=1
 		-I${PROJECT_SOURCE_DIR}/include -isystem ${KOS_BASE}/include -isystem ${KOS_BASE}/kernel/arch/dreamcast/include )
-	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c ${PROJECT_SOURCE_DIR}/src/core/unpack.c )
+	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
+	# (unpacking for speed: LZMA's bits are the stub's work while an upload comes)
 	add_custom_command( OUTPUT stub.elf stub.bin
-		COMMAND ${SH_GCC} ${BARE_FLAGS} -T ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${STUB_SOURCES} -lgcc -o stub.elf
+		COMMAND ${SH_GCC} ${BARE_FLAGS} -O2 -c ${PROJECT_SOURCE_DIR}/src/core/unpack.c -o stub-unpack.o
+		COMMAND ${SH_GCC} ${BARE_FLAGS} -T ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${STUB_SOURCES} stub-unpack.o -lgcc -o stub.elf
 		COMMAND ${SH_OBJCOPY} -O binary stub.elf stub.bin
-		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h ${PROJECT_SOURCE_DIR}/include/lucid/unpack.h
+		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/core/unpack.c ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h ${PROJECT_SOURCE_DIR}/include/lucid/unpack.h
 		COMMENT "the stub" )
 	add_custom_command( OUTPUT lucid-loader.elf
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -Wa,-I${CMAKE_CURRENT_BINARY_DIR} -T ${PROJECT_SOURCE_DIR}/src/loader/loader.ld ${PROJECT_SOURCE_DIR}/src/loader/loader.S -o lucid-loader.elf
@@ -84,6 +86,23 @@ if ( NOT LUCID_CONSOLE )
 		target_compile_definitions( lucid_host PRIVATE LUCID_HAVE_LZ4 )
 	elseif ( LUCID_LZ4 )
 		message( STATUS "lucid: deps/lz4 is not there (git submodule update --init): uploads go unpacked" )
+	endif()
+	# (and with LZMA: liblzma alone from deps/xz, a submodule: its LZMA1 encoder, no threads, tools, documents or tests)
+	option( LUCID_LZMA "uploads packed with LZMA (deps/xz)" ON )
+	if ( LUCID_LZMA AND EXISTS ${PROJECT_SOURCE_DIR}/deps/xz/CMakeLists.txt )
+		set( BUILD_SHARED_LIBS OFF )
+		set( BUILD_TESTING OFF )
+		set( XZ_ENCODERS "lzma1" CACHE STRING "" )
+		set( XZ_DECODERS "lzma1" CACHE STRING "" )
+		set( XZ_THREADS "no" CACHE STRING "" )
+		foreach( off XZ_NLS XZ_DOC XZ_TOOL_XZ XZ_TOOL_XZDEC XZ_TOOL_LZMADEC XZ_TOOL_LZMAINFO XZ_TOOL_SCRIPTS XZ_LZIP_DECODER XZ_MICROLZMA_ENCODER XZ_MICROLZMA_DECODER )
+			set( ${off} OFF CACHE BOOL "" )
+		endforeach()
+		add_subdirectory( deps/xz EXCLUDE_FROM_ALL )
+		target_link_libraries( lucid_host PRIVATE liblzma )
+		target_compile_definitions( lucid_host PRIVATE LUCID_HAVE_LZMA )
+	elseif ( LUCID_LZMA )
+		message( STATUS "lucid: deps/xz is not there (git submodule update --init): uploads go without LZMA" )
 	endif()
 	if ( WIN32 )
 		target_link_libraries( lucid_host PUBLIC ws2_32 )

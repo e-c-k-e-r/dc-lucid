@@ -54,7 +54,7 @@ bool readElf( const std::vector<uint8_t>& file, Program& program, std::string& e
 	return true;
 }
 
-std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t payload, const std::string& name, bool run, uint8_t method ) {
+std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t payload, const std::string& name, bool run, uint32_t methods ) {
 	std::vector<std::vector<uint8_t>> out;
 	Writer begin;
 	begin.u8( LUCID_UPLOAD_BEGIN ).u32( program.entry ).u32( (uint32_t) program.bytes ).u32( program.crc ).u32( run ? LUCID_UPLOAD_RUN : 0 );
@@ -62,10 +62,16 @@ std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t
 	out.push_back( std::move( begin.bytes ) );
 	const size_t chunk = payload - 5;
 	for ( const auto& record : program.records ) {
-		const std::vector<uint8_t> packed = method ? pack( method, record.bytes.data(), record.bytes.size() ) : std::vector<uint8_t>();
+		std::vector<uint8_t> packed;
+		uint8_t method = 0;
+		for ( uint8_t m = 1; m < 32; ++m ) {
+			if ( !( methods & ( 1u << m ) ) ) continue;
+			std::vector<uint8_t> p = pack( m, record.bytes.data(), record.bytes.size() );
+			if ( !p.empty() && ( packed.empty() || p.size() < packed.size() ) ) { packed = std::move( p ); method = m; }
+		}
 		if ( !packed.empty() ) {
 			Writer w;
-			w.u8( LUCID_UPLOAD_PACKED ).u8( method ).u32( record.address ).u32( (uint32_t) record.bytes.size() );
+			w.u8( LUCID_UPLOAD_PACKED ).u8( method ).u32( record.address ).u32( (uint32_t) record.bytes.size() ).u32( (uint32_t) packed.size() );
 			out.push_back( std::move( w.bytes ) );
 			for ( size_t at = 0; at < packed.size(); at += payload - 1 ) {
 				const size_t n = std::min( payload - 1, packed.size() - at );

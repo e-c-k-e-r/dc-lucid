@@ -74,14 +74,15 @@ enum {
 	LUCID_UPLOAD_DATA = 2,   // u32 address, bytes
 	LUCID_UPLOAD_ZERO = 3,   // u32 address, u32 size
 	LUCID_UPLOAD_END = 4,    // checked; RESULT says how it went, and it runs if BEGIN said so
-	LUCID_UPLOAD_PACKED = 5, // u8 method (LUCID_PACK_), u32 address, u32 bytes: a run of bytes packed, its packed bytes in the MOREs after
+	LUCID_UPLOAD_PACKED = 5, // u8 method (LUCID_PACK_), u32 address, u32 bytes, u32 packed bytes: a run packed, its packed bytes the MOREs
 	LUCID_UPLOAD_MORE = 6,   // packed bytes, in order
 };
 enum { LUCID_UPLOAD_RUN = 1 };
 
 // how a run of bytes may be packed; an end's HELLO says what it unpacks, 1 << method each in its capabilities
 enum {
-	LUCID_PACK_LZ4 = 1, // (LZ4's block format: the run one block)
+	LUCID_PACK_LZ4 = 1,  // (LZ4's block format: the run one block)
+	LUCID_PACK_LZMA = 2, // (LZMA1: its properties' byte ((pb * 5 + lp) * 9 + lc), u32 dictionary size, then the range coder's; no end marker)
 };
 
 // shot: u16 width, u16 height, u16 stride (bytes a row), u8 format, u8 0, then the rows

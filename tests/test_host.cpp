@@ -170,7 +170,7 @@ static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const 
 				const uint8_t method = r.u8();
 				runAt = r.u32();
 				run.assign( r.u32(), 0 );
-				lucid_unpack_begin( &unpack, method, run.data(), (uint32_t) run.size() );
+				lucid_unpack_begin( &unpack, method, run.data(), (uint32_t) run.size(), r.u32() );
 				if ( packed ) ++*packed;
 			} break;
 			case LUCID_UPLOAD_MORE: {
@@ -196,67 +196,74 @@ static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const 
 	return ok;
 }
 
-// the console's unpacking against the PC's packing: runs of several kinds, their packed bytes in pieces of every size, a bounded amount
-// written at a time; then bytes that are not a packed run (garbage, or a packed one damaged), which must never write outside the run
+// the console's unpacking against the PC's packing, each method this build packs with: runs of several kinds, their packed bytes in
+// pieces of every size, a bounded amount written at a time; then bytes that are not a packed run (garbage, or a packed one damaged), which
+// must never write outside the run nor take more than it was told there are
 static void testUnpack() {
-	if ( !( packMethods() & ( 1u << LUCID_PACK_LZ4 ) ) ) { std::printf( "(no LZ4 in this build: unpacking untested)\n" ); return; }
 	uint32_t seed = 1;
 	const auto next = [&] { seed = seed * 1103515245u + 12345u; return seed >> 16; };
-	std::vector<std::vector<uint8_t>> runs( 4 );
+	std::vector<std::vector<uint8_t>> runs( 5 );
 	runs[0].assign( 70000, 0 ); // (matches longer than 64 KB, of one byte back)
 	const char* text = "lucid drives a running Dreamcast from a PC over the coder cable. ";
 	for ( size_t i = 0; i < 50000; ++i ) runs[1].push_back( (uint8_t) text[( i + i / 997 ) % std::strlen( text )] );
 	for ( size_t i = 0; i < 100000; ++i ) runs[2].push_back( (uint8_t) ( next() % 9 == 0 ? next() : ( i * 13 ) / 7 ) );
 	for ( size_t i = 0; i < 60000; ++i ) runs[3].push_back( (uint8_t) ( ( i / 300 ) % 2 ? next() : i % 251 ) );
-	std::vector<std::vector<uint8_t>> packs;
-	for ( auto& run : runs ) {
-		packs.push_back( pack( LUCID_PACK_LZ4, run.data(), run.size() ) );
-		CHECK( !packs.back().empty() && packs.back().size() < run.size() );
-		for ( int trial = 0; trial < 6 && !packs.back().empty(); ++trial ) {
-			std::vector<uint8_t> out( run.size() + 64, 0xA5 );
+	for ( size_t i = 0; i < 64; ++i ) runs[4].push_back( (uint8_t) ( i % 3 ) ); // (shorter than a symbol's bytes)
+	for ( const uint8_t method : { (uint8_t) LUCID_PACK_LZ4, (uint8_t) LUCID_PACK_LZMA } ) {
+		if ( !( packMethods() & ( 1u << method ) ) ) { std::printf( "(no packing with %u in this build: its unpacking untested)\n", method ); continue; }
+		std::vector<std::vector<uint8_t>> packs;
+		for ( auto& run : runs ) {
+			packs.push_back( pack( method, run.data(), run.size() ) );
+			CHECK( !packs.back().empty() && packs.back().size() < run.size() );
+			for ( int trial = 0; trial < 6 && !packs.back().empty(); ++trial ) {
+				std::vector<uint8_t> out( run.size() + 64, 0xA5 );
+				lucid_unpack u;
+				const auto& p = packs.back();
+				lucid_unpack_begin( &u, method, out.data() + 32, (uint32_t) run.size(), (uint32_t) p.size() );
+				size_t at = 0;
+				int turns = 0;
+				while ( !u.bad && ( at < p.size() || lucid_unpack_owed( &u ) ) && ++turns < 10000000 ) {
+					const size_t piece = std::min( p.size() - at, (size_t) ( trial == 0 ? 1 : 1 + next() % 2000 ) );
+					at += lucid_unpack_input( &u, p.data() + at, piece, trial == 1 ? 1 : 1 + next() % 512 );
+				}
+				CHECK( lucid_unpack_done( &u ) && at == p.size() );
+				CHECK( std::memcmp( out.data() + 32, run.data(), run.size() ) == 0 );
+				CHECK( std::all_of( out.begin(), out.begin() + 32, []( uint8_t b ) { return b == 0xA5; } ) );
+				CHECK( std::all_of( out.end() - 32, out.end(), []( uint8_t b ) { return b == 0xA5; } ) );
+				// (and a byte past the packed ones: bad)
+				const uint8_t extra = 0;
+				lucid_unpack_input( &u, &extra, 1, 256 );
+				CHECK( u.bad );
+			}
+		}
+		for ( int trial = 0; trial < 3000; ++trial ) {
+			std::vector<uint8_t> in;
+			if ( trial % 2 ) {
+				in = packs[trial % packs.size()];
+				for ( int k = 0; k < 1 + trial % 5; ++k ) in[next() % in.size()] = (uint8_t) next();
+			} else {
+				if ( method == LUCID_PACK_LZMA ) in = { 0x5D, 0, 0, 1, 0, 0 }; // (a valid start, garbage after)
+				for ( uint32_t k = 0, n = 1 + next() % 400; k < n; ++k ) in.push_back( (uint8_t) next() );
+			}
+			const uint32_t size = 1 + next() % 5000;
+			std::vector<uint8_t> out( size + 64, 0xA5 );
 			lucid_unpack u;
-			lucid_unpack_begin( &u, LUCID_PACK_LZ4, out.data() + 32, (uint32_t) run.size() );
-			const auto& p = packs.back();
+			lucid_unpack_begin( &u, method, out.data() + 32, size, (uint32_t) in.size() );
 			size_t at = 0;
 			int turns = 0;
-			while ( !u.bad && ( at < p.size() || lucid_unpack_owed( &u ) ) && ++turns < 10000000 ) {
-				const size_t piece = std::min( p.size() - at, (size_t) ( trial == 0 ? 1 : 1 + next() % 2000 ) );
-				at += lucid_unpack_input( &u, p.data() + at, piece, trial == 1 ? 1 : 1 + next() % 512 );
-			}
-			CHECK( lucid_unpack_done( &u ) );
-			CHECK( std::memcmp( out.data() + 32, run.data(), run.size() ) == 0 );
+			while ( !u.bad && ( at < in.size() || lucid_unpack_owed( &u ) ) && ++turns < 1000000 ) at += lucid_unpack_input( &u, in.data() + at, in.size() - at, 1 + next() % 300 );
+			CHECK( turns < 1000000 );
+			CHECK( u.taken <= in.size() );
 			CHECK( std::all_of( out.begin(), out.begin() + 32, []( uint8_t b ) { return b == 0xA5; } ) );
 			CHECK( std::all_of( out.end() - 32, out.end(), []( uint8_t b ) { return b == 0xA5; } ) );
-			// (and a byte past the end: bad)
-			const uint8_t extra = 0;
-			lucid_unpack_input( &u, &extra, 1, 256 );
-			CHECK( u.bad );
 		}
-	}
-	for ( int trial = 0; trial < 3000; ++trial ) {
-		std::vector<uint8_t> in;
-		if ( trial % 2 ) {
-			in = packs[trial % packs.size()];
-			for ( int k = 0; k < 1 + trial % 5; ++k ) in[next() % in.size()] = (uint8_t) next();
-		} else
-			for ( uint32_t k = 0, n = 1 + next() % 400; k < n; ++k ) in.push_back( (uint8_t) next() );
-		const uint32_t size = 1 + next() % 5000;
-		std::vector<uint8_t> out( size + 64, 0xA5 );
-		lucid_unpack u;
-		lucid_unpack_begin( &u, LUCID_PACK_LZ4, out.data() + 32, size );
-		size_t at = 0;
-		int turns = 0;
-		while ( !u.bad && ( at < in.size() || lucid_unpack_owed( &u ) ) && ++turns < 1000000 ) at += lucid_unpack_input( &u, in.data() + at, in.size() - at, 1 + next() % 300 );
-		CHECK( turns < 1000000 );
-		CHECK( std::all_of( out.begin(), out.begin() + 32, []( uint8_t b ) { return b == 0xA5; } ) );
-		CHECK( std::all_of( out.end() - 32, out.end(), []( uint8_t b ) { return b == 0xA5; } ) );
 	}
 	// (an unknown method, and a run never begun: bad, nothing taken)
 	lucid_unpack u{};
 	const uint8_t b = 0x10;
 	CHECK( lucid_unpack_input( &u, &b, 1, 256 ) == 1 && u.bad );
 	uint8_t one = 0;
-	lucid_unpack_begin( &u, 99, &one, 1 );
+	lucid_unpack_begin( &u, 99, &one, 1, 1 );
 	CHECK( u.bad && lucid_unpack_input( &u, &b, 1, 256 ) == 0 );
 }
 
