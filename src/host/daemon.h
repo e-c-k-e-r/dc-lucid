@@ -42,7 +42,7 @@ public:
 	uint16_t boundControl = 0, boundConsole = 0, boundGdb = 0;
 
 private:
-	enum class Endpoint { Control, Console, Gdb };
+	enum class Endpoint { Control, Console, Gdb, Socket };
 	struct Client {
 		int id;
 		Endpoint endpoint;
@@ -53,14 +53,30 @@ private:
 		std::vector<uint8_t> payload;
 		std::string command;
 		bool logStream = false;
+		// (a client of a program's port: its number to the program, 0 once it is over there; what it may yet send, and what waits)
+		uint16_t connection = 0, port = 0;
+		uint32_t credit = 0;
+		std::vector<uint8_t> pending;
 	};
 	struct Event {
 		enum Kind { Bytes, TransportGone, Accept, ClientBytes, ClientGone } kind;
 		int client = -1;
 		Endpoint endpoint = Endpoint::Control;
 		os::socket_t socket = os::BAD_SOCKET;
+		uint16_t port = 0;
 		std::vector<uint8_t> bytes;
 	};
+	// a program's port, listened on here
+	struct Forward {
+		os::socket_t listener = os::BAD_SOCKET;
+		std::thread acceptor;
+	};
+	std::map<uint16_t, std::unique_ptr<Forward>> forwards;
+	uint16_t nextConnection = 0;
+	void forward( uint16_t port );
+	void stopForwards();
+	void flushSocket( Client& c );
+	Client* socketClient( uint16_t connection );
 	struct Outgoing { std::vector<uint8_t> bytes; size_t at = 0; };
 
 	Options options;

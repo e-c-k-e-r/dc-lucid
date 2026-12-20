@@ -1,6 +1,6 @@
 // the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
 // a push to the stub and through a running program (packed, when the stub can unpack), a run, a crash named, console lines, GDB's
-// bytes, shots (packed too), memory read and written, a profile, a reboot, the control port's answers. And the console's unpacking against the PC's packing
+// bytes, shots (packed too), a program's port, memory read and written, a profile, a reboot, the control port's answers. And the console's unpacking against the PC's packing
 #include "../src/host/bytes.h"
 #include "../src/host/daemon.h"
 #include "../src/host/pack.h"
@@ -44,7 +44,7 @@ struct FakeConsole {
 	std::vector<std::vector<uint8_t>> uploads;  // (upload messages)
 	std::vector<uint8_t> console, gdb;
 	std::vector<uint8_t> control;               // (control types received)
-	std::vector<std::vector<uint8_t>> controls, memory; // (control messages received, whole; and the memory channel's)
+	std::vector<std::vector<uint8_t>> controls, memory, sockets; // (control messages received, whole; the memory and socket channels')
 
 	static void onWrite( void* user, const uint8_t* bytes, size_t size ) { (void) !::write( ( (FakeConsole*) user )->fd, bytes, size ); }
 	static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t* data, size_t size ) {
@@ -60,6 +60,7 @@ struct FakeConsole {
 				f->control.push_back( m[0] );
 				f->controls.push_back( m );
 			} else if ( channel == LUCID_CHANNEL_MEMORY ) f->memory.push_back( m );
+			else if ( channel == LUCID_CHANNEL_SOCKET ) f->sockets.push_back( m );
 			m.clear();
 		}
 		return 0;
@@ -603,6 +604,78 @@ int main() {
 		os::closeSocket( s );
 		CHECK( loaded );
 		CHECK( got == "ok loaded\nL6\nhello\nX 9\n" );
+	}
+
+	// a program's port: the daemon listens on it, its client a connection given to the program as far as its credit goes, both ways; a close
+	// either way; the port gone when the program starts again
+	{
+		const uint16_t port = (uint16_t) ( 40000 + getpid() % 20000 );
+		f.start( LUCID_ROLE_PROGRAM );
+		CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+		f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=program" ) != std::string::npos; } );
+		Writer listen;
+		listen.u8( LUCID_SOCKET_LISTEN ).u16( 0 ).u16( port );
+		f.send( LUCID_CHANNEL_SOCKET, listen.bytes );
+		CHECK( f.until( [&] { return command( daemon.boundControl, "status" ).find( "ports=" + std::to_string( port ) ) != std::string::npos; } ) );
+		const auto socketMessages = [&]( uint8_t kind ) {
+			std::vector<std::vector<uint8_t>> found;
+			for ( auto& m : f.sockets ) if ( m[0] == kind ) found.push_back( m );
+			return found;
+		};
+		const auto received = [&]( uint16_t connection ) {
+			std::vector<uint8_t> bytes;
+			for ( auto& m : socketMessages( LUCID_SOCKET_DATA ) ) if ( ( m[1] | m[2] << 8 ) == connection ) bytes.insert( bytes.end(), m.begin() + 3, m.end() );
+			return bytes;
+		};
+		f.sockets.clear();
+		auto s = os::connectTcp( "127.0.0.1", port, error );
+		CHECK( s != os::BAD_SOCKET );
+		timeval t{ 5, 0 };
+		setsockopt( (int) s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof( t ) );
+		CHECK( f.until( [&] { return !socketMessages( LUCID_SOCKET_OPEN ).empty(); } ) );
+		const auto open = socketMessages( LUCID_SOCKET_OPEN ).front();
+		const uint16_t connection = (uint16_t) ( open[1] | open[2] << 8 );
+		CHECK( open.size() == 5 && ( open[3] | open[4] << 8 ) == port );
+		Writer credit;
+		credit.u8( LUCID_SOCKET_CREDIT ).u16( connection ).u32( 64 );
+		f.send( LUCID_CHANNEL_SOCKET, credit.bytes );
+		std::vector<uint8_t> sent( 100 );
+		for ( size_t i = 0; i < sent.size(); ++i ) sent[i] = (uint8_t) ( i * 3 );
+		os::sendAll( s, sent.data(), sent.size() );
+		CHECK( f.until( [&] { return received( connection ).size() >= 64; } ) );
+		f.until( [] { return false; }, 200 );
+		CHECK( received( connection ).size() == 64 ); // (no more than the credit)
+		f.send( LUCID_CHANNEL_SOCKET, credit.bytes );
+		CHECK( f.until( [&] { return received( connection ).size() == 100; } ) );
+		CHECK( received( connection ) == sent );
+		Writer back;
+		back.u8( LUCID_SOCKET_DATA ).u16( connection ).text( "hello" );
+		f.send( LUCID_CHANNEL_SOCKET, back.bytes );
+		Writer close;
+		close.u8( LUCID_SOCKET_CLOSE ).u16( connection );
+		f.send( LUCID_CHANNEL_SOCKET, close.bytes );
+		std::string got;
+		std::atomic<bool> done{ false };
+		std::thread reading( [&] {
+			char c;
+			while ( os::receive( s, &c, 1 ) == 1 ) got += c; // (until the daemon closes it)
+			done = true;
+		} );
+		f.until( [&] { return done.load(); }, 5000 );
+		reading.join();
+		os::closeSocket( s );
+		CHECK( got == "hello" );
+		// (a client that goes: the program is told)
+		f.sockets.clear();
+		s = os::connectTcp( "127.0.0.1", port, error );
+		CHECK( f.until( [&] { return !socketMessages( LUCID_SOCKET_OPEN ).empty(); } ) );
+		os::closeSocket( s );
+		CHECK( f.until( [&] { return !socketMessages( LUCID_SOCKET_CLOSE ).empty(); } ) );
+		// (the program again: its port is gone until it listens again)
+		f.start( LUCID_ROLE_PROGRAM );
+		CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+		CHECK( f.until( [&] { return command( daemon.boundControl, "status" ).find( "ports=" ) == std::string::npos; } ) );
+		CHECK( os::connectTcp( "127.0.0.1", port, error ) == os::BAD_SOCKET );
 	}
 
 	// memory read and written: the console answers on the memory channel (its address, its status, a read's bytes); refused, an error

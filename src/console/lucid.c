@@ -176,6 +176,182 @@ static void answerMemory( void ) {
 	memory.due = 1;
 }
 
+// sockets (lucid.h): the ports listened on (each said to the PC once a session), and the connections (0: a free one), their bytes in rings
+// both ways (had at the first lucid_listen). The program reads and writes them, the link thread fills and empties them; what one does
+// to the other's state, with interrupts off
+#define LISTENS 4
+#define CONNECTIONS 4
+#define CONNECTION_RING 8192
+static struct { uint16_t port; uint8_t said; } listens[LISTENS];
+static struct {
+	uint16_t id, port;
+	uint8_t told, gone, closing; // (OPENED given to the program; closed by the PC; closed by the program: CLOSE after its bytes)
+	uint32_t freed;              // (read since the PC was last told it may send that much again)
+	ring_t in, out;
+} connections[CONNECTIONS];
+static uint8_t* connectionMemory = NULL;
+static uint16_t refused[8]; // (connections there was no room for: CLOSE to say)
+static uint32_t refusedCount = 0;
+
+static int connectionOf( uint16_t id ) {
+	for ( int i = 0; i < CONNECTIONS; ++i )
+		if ( connections[i].id == id ) return i;
+	return -1;
+}
+
+// a socket message for the link thread to send, if one is due: listens to say, refusals, credit, bytes, closes
+static size_t socketFrame( uint8_t* frame, size_t payload ) {
+	static int turn = 0;
+	for ( int i = 0; i < LISTENS; ++i )
+		if ( listens[i].port && !listens[i].said ) {
+			listens[i].said = 1;
+			const uint8_t m[5] = { LUCID_SOCKET_LISTEN, 0, 0, (uint8_t) listens[i].port, (uint8_t) ( listens[i].port >> 8 ) };
+			memcpy( frame, m, 5 );
+			return 5;
+		}
+	if ( refusedCount ) {
+		const uint16_t id = refused[--refusedCount];
+		const uint8_t m[3] = { LUCID_SOCKET_CLOSE, (uint8_t) id, (uint8_t) ( id >> 8 ) };
+		memcpy( frame, m, 3 );
+		return 3;
+	}
+	for ( int k = 0; k < CONNECTIONS; ++k ) {
+		const int i = ( turn + k ) % CONNECTIONS;
+		if ( !connections[i].id ) continue;
+		const uint16_t id = connections[i].id;
+		frame[1] = (uint8_t) id;
+		frame[2] = (uint8_t) ( id >> 8 );
+		const irq_mask_t old = irq_disable();
+		const uint32_t freed = connections[i].freed;
+		const int credit = freed && ( freed >= 1024 || !ringUsed( &connections[i].in ) );
+		if ( credit ) connections[i].freed = 0;
+		irq_restore( old );
+		size_t n = 0;
+		if ( credit ) {
+			frame[0] = LUCID_SOCKET_CREDIT;
+			for ( int b = 0; b < 4; ++b ) frame[3 + b] = (uint8_t) ( freed >> ( 8 * b ) );
+			n = 7;
+		} else if ( ringUsed( &connections[i].out ) && !connections[i].gone ) {
+			frame[0] = LUCID_SOCKET_DATA;
+			n = 3 + ringRead( &connections[i].out, frame + 3, payload - 3 );
+		} else if ( connections[i].closing ) {
+			frame[0] = LUCID_SOCKET_CLOSE;
+			n = 3;
+			const irq_mask_t again = irq_disable();
+			connections[i].id = 0;
+			irq_restore( again );
+		}
+		if ( n ) {
+			turn = i + 1;
+			return n;
+		}
+	}
+	return 0;
+}
+
+// a socket message from the PC (in the link thread): a connection opened (taken, with all its ring as credit; or refused), its bytes, its end
+static int onSocket( const uint8_t* data, size_t size ) {
+	if ( size < 3 ) return 0;
+	const uint16_t id = (uint16_t) ( data[1] | data[2] << 8 );
+	const int i = connectionOf( id );
+	switch ( data[0] ) {
+		case LUCID_SOCKET_OPEN: {
+			const int free = connectionMemory && size >= 5 && i < 0 ? connectionOf( 0 ) : -1;
+			if ( free < 0 ) {
+				if ( refusedCount < 8 ) refused[refusedCount++] = id;
+				break;
+			}
+			const irq_mask_t old = irq_disable();
+			connections[free].in.head = connections[free].in.tail = connections[free].out.head = connections[free].out.tail = 0;
+			connections[free].port = (uint16_t) ( data[3] | data[4] << 8 );
+			connections[free].told = connections[free].gone = connections[free].closing = 0;
+			connections[free].freed = CONNECTION_RING - 1;
+			connections[free].id = id;
+			irq_restore( old );
+		} break;
+		case LUCID_SOCKET_DATA:
+			if ( i < 0 || connections[i].closing ) break;
+			if ( ringFree( &connections[i].in ) < size - 3 ) return 1; // (more than it was let send: it comes again)
+			for ( size_t k = 3; k < size; ++k ) ringPush( &connections[i].in, data[k] );
+			break;
+		case LUCID_SOCKET_CLOSE:
+			if ( i >= 0 ) connections[i].gone = 1;
+			break;
+	}
+	return 0;
+}
+
+int lucid_listen( uint16_t port ) {
+	if ( !running || !port ) return -1;
+	if ( !connectionMemory ) {
+		uint8_t* memory = malloc( CONNECTIONS * 2 * CONNECTION_RING );
+		if ( !memory ) return -1;
+		for ( int i = 0; i < CONNECTIONS; ++i ) {
+			connections[i].in = (ring_t) { memory + ( 2 * i ) * CONNECTION_RING, CONNECTION_RING, 0, 0 };
+			connections[i].out = (ring_t) { memory + ( 2 * i + 1 ) * CONNECTION_RING, CONNECTION_RING, 0, 0 };
+		}
+		connectionMemory = memory;
+	}
+	for ( int i = 0; i < LISTENS; ++i )
+		if ( listens[i].port == port ) return 0;
+	for ( int i = 0; i < LISTENS; ++i )
+		if ( !listens[i].port ) {
+			listens[i].said = 0;
+			listens[i].port = port;
+			return 0;
+		}
+	return -1;
+}
+
+int lucid_socket_next( int* connection, uint16_t* port ) {
+	static int turn = 0;
+	for ( int k = 0; k < CONNECTIONS; ++k ) {
+		const int i = ( turn + k ) % CONNECTIONS;
+		if ( !connections[i].id ) continue;
+		int kind = 0;
+		const irq_mask_t old = irq_disable();
+		if ( !connections[i].told ) kind = LUCID_SOCKET_OPENED;
+		else if ( ringUsed( &connections[i].in ) ) kind = LUCID_SOCKET_READABLE;
+		else if ( connections[i].gone ) {
+			// (closed by the program too: it knows; else it is told)
+			kind = connections[i].closing ? 0 : LUCID_SOCKET_CLOSED;
+			*connection = connections[i].id;
+			connections[i].id = 0;
+		}
+		connections[i].told = 1;
+		irq_restore( old );
+		if ( !kind ) continue;
+		if ( kind != LUCID_SOCKET_CLOSED ) *connection = connections[i].id;
+		if ( port ) *port = connections[i].port;
+		turn = i + 1;
+		return kind;
+	}
+	return 0;
+}
+
+size_t lucid_socket_read( int connection, void* data, size_t size ) {
+	const int i = connection > 0 ? connectionOf( (uint16_t) connection ) : -1;
+	if ( i < 0 ) return 0;
+	const size_t n = ringRead( &connections[i].in, data, size );
+	const irq_mask_t old = irq_disable();
+	connections[i].freed += (uint32_t) n;
+	irq_restore( old );
+	return n;
+}
+
+long lucid_socket_write( int connection, const void* data, size_t size ) {
+	const int i = connection > 0 ? connectionOf( (uint16_t) connection ) : -1;
+	if ( i < 0 || connections[i].gone || connections[i].closing ) return -1;
+	size_t n = 0;
+	while ( n < size && ringPush( &connections[i].out, ( (const uint8_t*) data )[n] ) ) ++n;
+	return (long) n;
+}
+
+void lucid_socket_close( int connection ) {
+	const int i = connection > 0 ? connectionOf( (uint16_t) connection ) : -1;
+	if ( i >= 0 ) connections[i].closing = 1;
+}
+
 // a shot of what is displayed, a frame at a time
 static struct { int active; uint32_t width, height, stride, words, gap, sof[2], interlaced, at, total; uint8_t header[8]; } shot;
 // (packed: its rows in blocks, each packed apart; the PC said it can unpack them, and there was the memory for it)
@@ -217,6 +393,7 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 				}
 			}
 		} break;
+		case LUCID_CHANNEL_SOCKET: return onSocket( data, size );
 		case LUCID_CHANNEL_MEMORY: {
 			// (a write: its address first, then its bytes over as many frames as it takes; answered once it is all here)
 			if ( memory.due ) return 1; // (one at a time: it comes again)
@@ -273,6 +450,10 @@ static void onSession( void* user, const lucid_hello* peer ) {
 	// (the PC started again: a request in flight is gone, and so is a shot)
 	if ( file.state == 2 ) file.state = 1, file.at = 0, file.replyHeadSize = 0, file.got = 0;
 	shot.active = 0;
+	// (its ports said again; its connections gone)
+	for ( int i = 0; i < LISTENS; ++i ) listens[i].said = 0;
+	for ( int i = 0; i < CONNECTIONS; ++i ) connections[i].gone = 1;
+	refusedCount = 0;
 }
 
 static uint32_t session = 0;
@@ -386,10 +567,10 @@ static void pump( uint32_t now ) {
 	static int turn = 0;
 	if ( !lucid_link_ready( &link_ ) ) return;
 	const size_t payload = lucid_link_payload( &link_ );
-	for ( int idle = 0; idle < 7 && lucid_link_space( &link_ ); ) {
+	for ( int idle = 0; idle < 8 && lucid_link_space( &link_ ); ) {
 		size_t n = 0;
 		uint8_t channel = 0, flags = LUCID_END;
-		switch ( turn = ( turn + 1 ) % 7 ) {
+		switch ( turn = ( turn + 1 ) % 8 ) {
 			case 0: n = ringRead( &logRing, frame, payload ); channel = LUCID_CHANNEL_LOG; break;
 			case 1: n = ringRead( &consoleOut, frame, payload ); channel = LUCID_CHANNEL_CONSOLE; break;
 			case 2: n = ringRead( &gdbOut, frame, payload ); channel = LUCID_CHANNEL_GDB; break;
@@ -437,6 +618,10 @@ static void pump( uint32_t now ) {
 				}
 				if ( memory.sent < 8 + memory.size ) flags = 0;
 				else memory.due = 0;
+				break;
+			case 7:
+				channel = LUCID_CHANNEL_SOCKET;
+				n = socketFrame( frame, payload );
 				break;
 		}
 		if ( n == 0 ) { ++idle; continue; }

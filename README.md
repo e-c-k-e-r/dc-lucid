@@ -28,7 +28,8 @@ Adapter can be another.
     $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # the disc (data/ is its /cd)
 
 `cmake --install build_dc` puts liblucid in KallistiOS's addons. The test programs: `lucid-hello` (knows nothing of lucid),
-`lucid-program` (uses liblucid), `lucid-gdb` (waits in GDB's stub), `lucid-maple` (what is on the controller ports, and what comes from it).
+`lucid-program` (uses liblucid), `lucid-gdb` (waits in GDB's stub), `lucid-maple` (what is on the controller ports, and what comes from it),
+`lucid-socket` (an echo on port 9000).
 
 ## Use
 
@@ -47,6 +48,9 @@ default). The console's lines are the control port +1.
 On Linux the daemon sets an FTDI cable's latency timer to 1 ms (root may be needed); on Windows set it in the port's advanced settings.
 
 ## In a program
+
+A program's ports: `lucid_listen( 9000 )`, and `lucid serve` listens on 9000 (on its `--listen` address) for as long as the program
+runs; each client is a connection in the program (`lucid_socket_next`, `_read`, `_write`, `_close`), its bytes as they are both ways.
 
 ```c
 #include <lucid/lucid.h>

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,23 @@ void lucid_console_write( const char* text, size_t size );
 void lucid_on_exit( void ( *handler )( void ) );
 // once a frame (or so): what was asked of the program, in its thread
 void lucid_poll( void );
+
+// sockets: ports the PC can connect to (`lucid serve` listens on the same numbers, on its --listen address), each client a connection
+// here, its bytes as they are both ways. Up to 4 ports, and 4 connections at once (8 KB a way each: 64 KB, had at the first lucid_listen)
+#define LUCID_SOCKET_OPENED 1   // a client connected to `port`
+#define LUCID_SOCKET_READABLE 2 // bytes have come on it: read them (or this comes again)
+#define LUCID_SOCKET_CLOSED 3   // the client went, and all it sent was read: the connection is no more
+
+// a port the PC can connect to, for as long as the program runs (said again if the PC starts again): 0, or -1 (too many, or no memory)
+int lucid_listen( uint16_t port );
+// what is new on the connections, one thing a call (LUCID_SOCKET_), or 0 for nothing: its connection, and the port of one opened
+int lucid_socket_next( int* connection, uint16_t* port );
+// what has come on a connection, up to `size` bytes
+size_t lucid_socket_read( int connection, void* data, size_t size );
+// bytes to send on it: how many it took (the rest, later), -1 if it is closed
+long lucid_socket_write( int connection, const void* data, size_t size );
+// a connection closed from this side, after what was written to it
+void lucid_socket_close( int connection );
 
 #ifdef __cplusplus
 }

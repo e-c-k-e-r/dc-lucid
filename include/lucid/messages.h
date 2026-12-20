@@ -10,6 +10,7 @@
 // - memory: from the PC, a write (u32 address, then the bytes); from the console, how a read or a write went (u32 address, i32 0 or
 //   refused: not memory to be read or written there, or nothing to do it; then a read's bytes). Main RAM (written past the stub's
 //   64 KB) and video memory's 32-bit area
+// - socket: a program's ports, which the PC's clients connect to (the daemon listens on the same numbers), and their bytes as they are
 // - GDB: the remote protocol's bytes as they are, both ways (KallistiOS's stub frames and acknowledges its own packets). From the PC while
 //   a program runs, a packet or 0x03 stops it; an empty message says the debugger went away (a wait for its bytes ends with none, or the
 //   stub would wait for ever after a detach)
@@ -85,6 +86,15 @@ enum {
 	LUCID_UPLOAD_MORE = 6,   // packed bytes, in order
 };
 enum { LUCID_UPLOAD_RUN = 1 };
+
+// socket: u8 kind, u16 connection (the PC's number for it; 0 for LISTEN), then the kind's
+enum {
+	LUCID_SOCKET_LISTEN = 1, // program -> PC: u16 port: listen there for it (for as long as it runs)
+	LUCID_SOCKET_OPEN = 2,   // PC -> program: u16 port: a client connected (answered with CREDIT, or CLOSE: no room for it)
+	LUCID_SOCKET_DATA = 3,   // either way: bytes (from the PC: no more than CREDIT has allowed)
+	LUCID_SOCKET_CLOSE = 4,  // either way: the connection is over (what was sent before it still counts)
+	LUCID_SOCKET_CREDIT = 5, // program -> PC: u32 bytes more it may be sent
+};
 
 // how a run of bytes may be packed; an end's HELLO says what it unpacks, 1 << method each in its capabilities
 enum {

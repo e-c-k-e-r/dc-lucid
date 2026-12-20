@@ -128,6 +128,7 @@ void Daemon::stop() {
 		os::closeSocket( listeners[i] );
 		if ( acceptors[i].joinable() ) acceptors[i].join();
 	}
+	stopForwards();
 	for ( auto& [ id, c ] : clients ) os::shutdownSocket( c->socket );
 	for ( auto& [ id, c ] : clients ) {
 		if ( c->reader.joinable() ) c->reader.join();
@@ -199,6 +200,7 @@ void Daemon::sessionStarted( const lucid_hello& peer ) {
 	if ( runClient && peer.role == LUCID_ROLE_STUB ) runEndBy = os::millis() + 6000; // (its EXITED, unless it was rebooted)
 	if ( profileClient ) { reply( profileClient, "error the console started again" ); profileClient = 0; }
 	if ( memoryClient ) { reply( memoryClient, "error the console started again" ); memoryClient = 0; }
+	stopForwards(); // (a program that listens again has them back)
 	if ( push ) {
 		if ( push->uploading ) finishPush( false, "the console started again during the upload" );
 		else if ( peer.role == LUCID_ROLE_STUB ) startUpload( os::millis() );
@@ -285,6 +287,24 @@ void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
 			std::vector<uint8_t> answer;
 			if ( files.handle( bytes, answer ) ) queue( LUCID_CHANNEL_FILE, std::move( answer ) );
 			else pendingFile = std::move( bytes ); // (a read of what is typed: when something is)
+		} break;
+		case LUCID_CHANNEL_SOCKET: {
+			Reader r( bytes );
+			const uint8_t kind = r.u8();
+			const uint16_t connection = r.u16();
+			Client* c = socketClient( connection );
+			if ( r.bad ) break;
+			if ( kind == LUCID_SOCKET_LISTEN ) {
+				const uint16_t port = r.u16();
+				if ( !r.bad && port && !forwards.count( port ) ) forward( port );
+			} else if ( kind == LUCID_SOCKET_CREDIT && c ) {
+				c->credit += r.u32();
+				flushSocket( *c );
+			} else if ( kind == LUCID_SOCKET_DATA && c ) os::sendAll( c->socket, r.here(), r.left() );
+			else if ( kind == LUCID_SOCKET_CLOSE && c ) {
+				c->connection = 0; // (over there already: not said back)
+				os::shutdownSocket( c->socket );
+			}
 		} break;
 		case LUCID_CHANNEL_MEMORY: {
 			if ( !memoryClient ) break;
@@ -470,6 +490,14 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 			c->id = nextClient++;
 			c->endpoint = e.endpoint;
 			c->socket = e.socket;
+			if ( e.endpoint == Endpoint::Socket ) {
+				if ( !++nextConnection ) ++nextConnection;
+				c->connection = nextConnection;
+				c->port = e.port;
+				Writer w;
+				w.u8( LUCID_SOCKET_OPEN ).u16( c->connection ).u16( c->port );
+				queue( LUCID_CHANNEL_SOCKET, std::move( w.bytes ) );
+			}
 			const int id = c->id;
 			const os::socket_t s = c->socket;
 			c->reader = std::thread( [this, id, s] {
@@ -496,6 +524,11 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 			if ( pingClient == e.client ) pingClient = 0;
 			if ( runClient == e.client ) runClient = 0;
 			if ( memoryClient == e.client ) memoryClient = 0;
+			if ( auto it = clients.find( e.client ); it != clients.end() && it->second->connection && lucid_link_ready( &link ) ) {
+				Writer w;
+				w.u8( LUCID_SOCKET_CLOSE ).u16( it->second->connection );
+				queue( LUCID_CHANNEL_SOCKET, std::move( w.bytes ) );
+			}
 			if ( profileClient == e.client ) {
 				profileClient = 0;
 				if ( lucid_link_ready( &link ) && link.peer.role == LUCID_ROLE_PROGRAM ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_PROFILE, 0, 0, 0, 0 } );
@@ -507,6 +540,11 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 			if ( it == clients.end() ) break;
 			Client& c = *it->second;
 			if ( c.endpoint == Endpoint::Gdb ) { queue( LUCID_CHANNEL_GDB, std::move( e.bytes ) ); break; }
+			if ( c.endpoint == Endpoint::Socket ) {
+				c.pending.insert( c.pending.end(), e.bytes.begin(), e.bytes.end() );
+				flushSocket( c );
+				break;
+			}
 			if ( c.endpoint == Endpoint::Console ) {
 				// (typed: a program reading its input through dcload has it first)
 				if ( !pendingFile.empty() ) {
@@ -580,6 +618,9 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		std::string s = "ok connected=" + std::string( ready ? "1" : "0" );
 		if ( ready ) s += std::string( " role=" ) + roleName( link.peer.role ) + " name=" + link.peer.name + " window=" + std::to_string( link.window ) + " payload=" + std::to_string( link.max_payload );
 		s += " errors=" + std::to_string( link.errors ) + " timeouts=" + std::to_string( link.timeouts ) + " resends=" + std::to_string( link.fastResends );
+		std::string ports;
+		for ( auto& [ port, f ] : forwards ) ports += ( ports.empty() ? "" : "," ) + std::to_string( port );
+		if ( !ports.empty() ) s += " ports=" + ports;
 		reply( c.id, s );
 	} else if ( command == "reboot" || command == "exit" ) {
 		if ( !ready ) { reply( c.id, "error no console" ); return; }
@@ -692,6 +733,64 @@ void Daemon::endProfile( uint32_t taken, uint32_t lost ) {
 	reply( profileClient, "ok " + std::to_string( bytes.size() ), &bytes );
 	profileClient = 0;
 	profileEndBy = 0;
+}
+
+// a program's port, listened on here (the same number, on the --listen address): each client one of its connections
+void Daemon::forward( uint16_t port ) {
+	std::string error;
+	auto f = std::make_unique<Forward>();
+	f->listener = os::listenTcp( options.listen, port, error );
+	if ( f->listener == os::BAD_SOCKET ) { say( "the program's port " + std::to_string( port ) + " can't be listened on here: " + error ); return; }
+	const os::socket_t listener = f->listener;
+	f->acceptor = std::thread( [this, listener, port] {
+		for ( ;; ) {
+			const auto s = os::acceptTcp( listener );
+			if ( s == os::BAD_SOCKET ) return;
+			if ( !running ) { os::closeSocket( s ); return; }
+			Event e{ Event::Accept };
+			e.endpoint = Endpoint::Socket;
+			e.socket = s;
+			e.port = port;
+			post( std::move( e ) );
+		}
+	} );
+	forwards[port] = std::move( f );
+	say( "the program listens on " + std::to_string( port ) + " (here: " + options.listen + ":" + std::to_string( port ) + ")" );
+}
+
+// (the program's ports closed here, and their clients)
+void Daemon::stopForwards() {
+	for ( auto& [ port, f ] : forwards ) {
+		os::shutdownSocket( f->listener );
+		os::closeSocket( f->listener );
+		if ( f->acceptor.joinable() ) f->acceptor.join();
+	}
+	forwards.clear();
+	for ( auto& [ id, c ] : clients )
+		if ( c->endpoint == Endpoint::Socket ) {
+			c->connection = 0;
+			os::shutdownSocket( c->socket );
+		}
+}
+
+// what a port's client sent, to the program as far as its credit goes
+void Daemon::flushSocket( Client& c ) {
+	const size_t most = lucid_link_payload( &link ) - 3;
+	while ( c.connection && c.credit && !c.pending.empty() ) {
+		const size_t n = std::min( { (size_t) c.credit, most, c.pending.size() } );
+		Writer w;
+		w.u8( LUCID_SOCKET_DATA ).u16( c.connection ).raw( c.pending.data(), n );
+		queue( LUCID_CHANNEL_SOCKET, std::move( w.bytes ) );
+		c.pending.erase( c.pending.begin(), c.pending.begin() + (long) n );
+		c.credit -= (uint32_t) n;
+	}
+}
+
+Daemon::Client* Daemon::socketClient( uint16_t connection ) {
+	if ( !connection ) return nullptr;
+	for ( auto& [ id, c ] : clients )
+		if ( c->endpoint == Endpoint::Socket && c->connection == connection ) return c.get();
+	return nullptr;
 }
 
 // a run's end: "X <code>", or "E <why>" if lucid can't say; its client let go
