@@ -3,6 +3,7 @@
 #include "pack.h"
 
 #include <lucid/messages.h>
+#include <lucid/unpack.h>
 
 #include <algorithm>
 #include <chrono>
@@ -225,6 +226,32 @@ void Daemon::receive( uint8_t channel, uint8_t flags, const uint8_t* data, size_
 }
 
 // RGB from a shot's pixels
+// a packed shot as it would have come unpacked: its header, then its rows (false: blocks that don't add up)
+static bool unpackShot( std::vector<uint8_t>& shot ) {
+	if ( shot.size() < 8 || !shot[7] ) return true;
+	std::vector<uint8_t> rows( shot.begin(), shot.begin() + 8 );
+	rows[7] = 0;
+	Reader r( shot );
+	r.at = 8;
+	while ( r.left() ) {
+		const uint32_t bytes = r.u32(), packed = r.u32();
+		if ( r.bad || bytes > ( 1u << 20 ) || r.left() < ( packed ? packed : bytes ) ) return false;
+		const size_t at = rows.size();
+		rows.resize( at + bytes );
+		if ( !packed ) std::memcpy( rows.data() + at, r.here(), bytes );
+		else {
+			lucid_unpack u;
+			lucid_unpack_begin( &u, shot[7], rows.data() + at, bytes, packed );
+			size_t taken = 0;
+			while ( !u.bad && ( taken < packed || lucid_unpack_owed( &u ) ) ) taken += lucid_unpack_input( &u, r.here() + taken, packed - taken, 1u << 20 );
+			if ( !lucid_unpack_done( &u ) ) return false;
+		}
+		r.at += packed ? packed : bytes;
+	}
+	shot.swap( rows );
+	return true;
+}
+
 static bool shotToRgb( const std::vector<uint8_t>& shot, std::vector<uint8_t>& rgb, uint32_t& width, uint32_t& height, std::string& error ) {
 	Reader r( shot );
 	width = r.u16();
@@ -267,7 +294,8 @@ void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
 			std::vector<uint8_t> rgb;
 			uint32_t width, height;
 			std::string error;
-			if ( !shotToRgb( bytes, rgb, width, height, error ) ) reply( shotClient, "error " + error );
+			if ( !unpackShot( bytes ) ) reply( shotClient, "error a packed shot that did not unpack" );
+			else if ( !shotToRgb( bytes, rgb, width, height, error ) ) reply( shotClient, "error " + error );
 			else {
 				const auto png = encodePng( rgb.data(), width, height );
 				reply( shotClient, "ok " + std::to_string( png.size() ) + " " + std::to_string( width ) + "x" + std::to_string( height ), &png );
@@ -569,7 +597,7 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		if ( !ready || link.peer.role != LUCID_ROLE_PROGRAM ) { reply( c.id, "error no program to take it" ); return; }
 		shotClient = c.id;
 		shotDeadline = now + 120000;
-		queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_SHOT, 0 } );
+		queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_SHOT, 0, (uint8_t) LUCID_UNPACKS } ); // (as displayed; packed if the program will)
 	} else if ( command == "log" ) {
 		reply( c.id, "ok" );
 		os::sendAll( c.socket, recent.data(), recent.size() );

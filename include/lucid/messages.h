@@ -23,7 +23,7 @@ enum {
 	LUCID_CONTROL_INFO = 1,    // console -> PC: text, "key=value" lines (what runs, its memory, ...)
 	LUCID_CONTROL_REBOOT = 2,  // PC -> console: reboot (the BIOS boots the disc again: its loader)
 	LUCID_CONTROL_EXIT = 3,    // PC -> program: return to the stub, when it next can
-	LUCID_CONTROL_SHOT = 4,    // PC -> program: a screenshot (u8 format wanted: 0 as displayed)
+	LUCID_CONTROL_SHOT = 4,    // PC -> program: a screenshot (u8 format wanted: 0 as displayed; u8 1 << method each the PC unpacks)
 	LUCID_CONTROL_PING = 5,    // either way: u32 cookie; answered with PONG and the same cookie
 	LUCID_CONTROL_PONG = 6,
 	LUCID_CONTROL_RESULT = 7,  // console -> PC: i32 code (0 good), then text: how an upload or a request ended
@@ -88,7 +88,8 @@ enum {
 	LUCID_PACK_LZMA = 2, // (LZMA1: its properties' byte ((pb * 5 + lp) * 9 + lc), u32 dictionary size, then the range coder's; no end marker)
 };
 
-// shot: u16 width, u16 height, u16 stride (bytes a row), u8 format, u8 0, then the rows
+// shot: u16 width, u16 height, u16 stride (bytes a row), u8 format, u8 packing (0: the rows as they are; LUCID_PACK_LZ4: the rows in
+// blocks, each u32 bytes, u32 packed bytes (0: as they are), then those), then the rows
 enum { LUCID_SHOT_RGB565 = 1, LUCID_SHOT_RGB555 = 2, LUCID_SHOT_RGB888 = 3, LUCID_SHOT_XRGB8888 = 4 };
 
 #ifdef __cplusplus

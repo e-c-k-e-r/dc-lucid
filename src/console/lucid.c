@@ -5,6 +5,7 @@
 #include <lucid/core.h>
 #include <lucid/lucid.h>
 #include <lucid/messages.h>
+#include <lucid/pack.h>
 
 #include "scif.h"
 
@@ -154,6 +155,14 @@ static void profile( uint32_t rate ) {
 
 // a shot of what is displayed, a frame at a time
 static struct { int active; uint32_t width, height, stride, words, gap, sof[2], interlaced, at, total; uint8_t header[8]; } shot;
+// (packed: its rows in blocks, each packed apart; the PC said it can unpack them, and there was the memory for it)
+#define SHOT_BLOCK 16384
+static struct {
+	uint8_t method, *raw, *block;
+	uint16_t* table;
+	uint32_t blockAt, blockSize;
+} shotPack;
+static volatile uint8_t shotPacking = 0;
 
 static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t* data, size_t size ) {
 	switch ( channel ) {
@@ -190,7 +199,10 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 			switch ( data[0] ) {
 				case LUCID_CONTROL_REBOOT: arch_reboot();
 				case LUCID_CONTROL_EXIT: exitAsked = 1; break;
-				case LUCID_CONTROL_SHOT: shotAsked = 1; break;
+				case LUCID_CONTROL_SHOT:
+					shotPacking = size >= 3 ? data[2] : 0;
+					shotAsked = 1;
+					break;
 				case LUCID_CONTROL_PROFILE:
 					if ( size >= 5 ) profileAsked = (uint32_t) data[1] | data[2] << 8 | data[3] << 16 | (uint32_t) data[4] << 24;
 					break;
@@ -246,10 +258,29 @@ static void startShot( void ) {
 	shot.at = 0;
 	shot.total = 8 + shot.stride * shot.height;
 	shot.active = 1;
+	// (its buffers had once, and kept: not when GDB has the program stopped, as its heap may be anyone's then)
+	shotPack.method = 0;
+	shotPack.blockAt = shotPack.blockSize = 0;
+	if ( !( shotPacking & ( 1u << LUCID_PACK_LZ4 ) ) || ( !shotPack.raw && polled ) ) return;
+	if ( !shotPack.raw ) {
+		shotPack.raw = malloc( SHOT_BLOCK );
+		shotPack.block = malloc( 8 + SHOT_BLOCK );
+		shotPack.table = malloc( LUCID_PACK_TABLE * sizeof( uint16_t ) );
+		if ( !shotPack.raw || !shotPack.block || !shotPack.table ) {
+			free( shotPack.raw );
+			free( shotPack.block );
+			free( shotPack.table );
+			shotPack.raw = shotPack.block = NULL;
+			shotPack.table = NULL;
+			return;
+		}
+	}
+	shotPack.method = LUCID_PACK_LZ4;
+	shot.header[7] = LUCID_PACK_LZ4;
 }
 
 // a frame's worth of the shot: its header, then its rows (a frame line from its field, through the 32-bit area)
-static size_t shotBytes( uint8_t* out, size_t max ) {
+static size_t shotRaw( uint8_t* out, size_t max ) {
 	size_t n = 0;
 	while ( n < max && shot.at < shot.total ) {
 		if ( shot.at < 8 ) { out[n++] = shot.header[shot.at++]; continue; }
@@ -266,6 +297,38 @@ static size_t shotBytes( uint8_t* out, size_t max ) {
 	}
 	return n;
 }
+
+// the shot as it goes: as it is, or its header, then its rows a block at a time (u32 bytes, u32 packed, 0: as they are; then those)
+static size_t shotBytes( uint8_t* out, size_t max ) {
+	if ( !shotPack.method ) return shotRaw( out, max );
+	size_t n = 0;
+	while ( n < max ) {
+		if ( shotPack.blockAt == shotPack.blockSize ) {
+			if ( shot.at >= shot.total ) break;
+			shotPack.blockAt = 0;
+			if ( shot.at < 8 ) {
+				shotPack.blockSize = (uint32_t) shotRaw( shotPack.block, 8 );
+				continue;
+			}
+			const uint32_t raw = (uint32_t) shotRaw( shotPack.raw, SHOT_BLOCK );
+			uint32_t packed = (uint32_t) lucid_pack_lz4( shotPack.raw, raw, shotPack.block + 8, SHOT_BLOCK, shotPack.table );
+			if ( !packed || packed >= raw ) {
+				memcpy( shotPack.block + 8, shotPack.raw, raw );
+				packed = 0;
+			}
+			for ( int b = 0; b < 4; ++b ) {
+				shotPack.block[b] = (uint8_t) ( raw >> ( 8 * b ) );
+				shotPack.block[4 + b] = (uint8_t) ( packed >> ( 8 * b ) );
+			}
+			shotPack.blockSize = 8 + ( packed ? packed : raw );
+		}
+		while ( n < max && shotPack.blockAt < shotPack.blockSize ) out[n++] = shotPack.block[shotPack.blockAt++];
+	}
+	return n;
+}
+
+// (all of it gone)
+static int shotDone( void ) { return shot.at >= shot.total && shotPack.blockAt == shotPack.blockSize; }
 
 // what waits to go, a frame from each in turn while the window has room
 static void pump( uint32_t now ) {
@@ -294,7 +357,7 @@ static void pump( uint32_t now ) {
 				if ( !shot.active ) break;
 				channel = LUCID_CHANNEL_SHOT;
 				n = shotBytes( frame, payload );
-				if ( shot.at < shot.total ) flags = 0;
+				if ( !shotDone() ) flags = 0;
 				else shot.active = 0;
 				break;
 			case 5:

@@ -8,7 +8,11 @@
 
 #include <lucid/core.h>
 #include <lucid/messages.h>
+#include <lucid/pack.h>
 #include <lucid/unpack.h>
+#ifdef LUCID_HAVE_LZ4
+#include <lz4.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -277,9 +281,51 @@ static void testUnpack() {
 	CHECK( u.bad && lucid_unpack_input( &u, &b, 1, 256 ) == 0 );
 }
 
+// the console's packing (for shots), unpacked by the core and by lz4 itself: framebuffer-like runs (flat, gradients, noise), text, zeros,
+// random, 1 byte to 64 KB; and too little room: 0
+static void testPack() {
+	uint32_t seed = 7;
+	const auto next = [&] { seed = seed * 1103515245u + 12345u; return seed >> 16; };
+	std::vector<std::vector<uint8_t>> runs;
+	for ( size_t size : { (size_t) 1, (size_t) 12, (size_t) 13, (size_t) 100, (size_t) 16384, (size_t) 65536 } ) {
+		std::vector<uint8_t> flat( size ), gradient( size ), noisy( size ), text( size ), random( size );
+		for ( size_t i = 0; i < size; ++i ) {
+			const uint16_t pixel = (uint16_t) ( ( i / 2 ) % 640 < 320 ? 0xF800 : 0x001F ), ramp = (uint16_t) ( ( i / 2 ) % 640 * 31 / 640 );
+			flat[i] = (uint8_t) ( i & 1 ? pixel >> 8 : pixel );
+			gradient[i] = (uint8_t) ( i & 1 ? ramp >> 8 : ramp );
+			noisy[i] = (uint8_t) ( flat[i] ^ ( next() % 7 == 0 ? next() & 3 : 0 ) );
+			text[i] = (uint8_t) "the console's screen, packed: "[i % 30];
+			random[i] = (uint8_t) next();
+		}
+		for ( auto* r : { &flat, &gradient, &noisy, &text, &random } ) runs.push_back( *r );
+		runs.push_back( std::vector<uint8_t>( size, 0 ) );
+	}
+	std::vector<uint16_t> table( LUCID_PACK_TABLE );
+	for ( const auto& run : runs ) {
+		std::vector<uint8_t> packed( run.size() + run.size() / 255 + 16 );
+		const size_t n = lucid_pack_lz4( run.data(), run.size(), packed.data(), packed.size(), table.data() );
+		CHECK( n > 0 && n <= packed.size() );
+		std::vector<uint8_t> out( run.size() + 1 );
+		lucid_unpack u;
+		lucid_unpack_begin( &u, LUCID_PACK_LZ4, out.data(), (uint32_t) run.size(), (uint32_t) n );
+		size_t at = 0;
+		while ( !u.bad && ( at < n || lucid_unpack_owed( &u ) ) ) at += lucid_unpack_input( &u, packed.data() + at, n - at, 4096 );
+		CHECK( lucid_unpack_done( &u ) && std::equal( run.begin(), run.end(), out.begin() ) );
+#ifdef LUCID_HAVE_LZ4
+		std::fill( out.begin(), out.end(), 0 );
+		CHECK( LZ4_decompress_safe( (const char*) packed.data(), (char*) out.data(), (int) n, (int) run.size() ) == (int) run.size() );
+		CHECK( std::equal( run.begin(), run.end(), out.begin() ) );
+#endif
+		if ( n > 1 ) CHECK( lucid_pack_lz4( run.data(), run.size(), packed.data(), n - 1, table.data() ) == 0 );
+	}
+	std::vector<uint8_t> big( 65537 ), room( 70000 );
+	CHECK( lucid_pack_lz4( big.data(), big.size(), room.data(), room.size(), table.data() ) == 0 );
+}
+
 int main() {
 	os::startup();
 	testUnpack();
+	testPack();
 	const fs::path root = fs::temp_directory_path() / ( "lucid_test_" + std::to_string( getpid() ) );
 	fs::create_directories( root / "sub" );
 	std::ofstream( root / "hello.txt" ) << "hi there";
@@ -458,6 +504,39 @@ int main() {
 	stub.join();
 	CHECK( answer.rfind( "ok ", 0 ) == 0 && answer.find( "4x2" ) != std::string::npos );
 	CHECK( png.size() > 8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G' );
+	// (and packed, as a program does when the PC asks for it so: the same 64 x 64 rows as they are, then packed, a block of them packed and
+	// a block as they are: the same picture)
+	{
+		std::vector<uint8_t> rows( 64 * 128 ), pngs[2];
+		for ( size_t i = 0; i < rows.size(); i += 2 ) {
+			rows[i] = (uint8_t) ( i / 128 );
+			rows[i + 1] = 0xF8;
+		}
+		for ( int packing = 0; packing < 2; ++packing ) {
+			f.control.clear();
+			stop = false;
+			stub = std::thread( [&] {
+				if ( !f.until( [&] { return std::find( f.control.begin(), f.control.end(), LUCID_CONTROL_SHOT ) != f.control.end(); } ) ) return;
+				Writer shot;
+				shot.u16( 64 ).u16( 64 ).u16( 128 ).u8( LUCID_SHOT_RGB565 ).u8( packing ? LUCID_PACK_LZ4 : 0 );
+				if ( !packing ) shot.raw( rows.data(), rows.size() );
+				else {
+					std::vector<uint8_t> packed( 8192 );
+					std::vector<uint16_t> table( LUCID_PACK_TABLE );
+					const size_t n = lucid_pack_lz4( rows.data(), 4096, packed.data(), packed.size(), table.data() );
+					shot.u32( 4096 ).u32( (uint32_t) n ).raw( packed.data(), n );
+					shot.u32( 4096 ).u32( 0 ).raw( rows.data() + 4096, 4096 );
+				}
+				f.send( LUCID_CHANNEL_SHOT, shot.bytes );
+				f.until( [&] { return stop.load(); }, 3000 );
+			} );
+			answer = command( daemon.boundControl, "shot", nullptr, &pngs[packing] );
+			stop = true;
+			stub.join();
+			CHECK( answer.rfind( "ok ", 0 ) == 0 && answer.find( "64x64" ) != std::string::npos );
+		}
+		CHECK( !pngs[0].empty() && pngs[0] == pngs[1] );
+	}
 
 	// console lines and GDB's bytes, both ways
 	{
