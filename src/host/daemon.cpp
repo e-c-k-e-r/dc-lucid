@@ -196,6 +196,7 @@ void Daemon::sessionStarted( const lucid_hello& peer ) {
 	programRunning = false;
 	if ( shotClient ) { reply( shotClient, "error the console started again" ); shotClient = 0; }
 	if ( runClient && peer.role == LUCID_ROLE_STUB ) runEndBy = os::millis() + 6000; // (its EXITED, unless it was rebooted)
+	if ( profileClient ) { reply( profileClient, "error the console started again" ); profileClient = 0; }
 	if ( push ) {
 		if ( push->uploading ) finishPush( false, "the console started again during the upload" );
 		else if ( peer.role == LUCID_ROLE_STUB ) startUpload( os::millis() );
@@ -257,6 +258,10 @@ void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
 			if ( files.handle( bytes, answer ) ) queue( LUCID_CHANNEL_FILE, std::move( answer ) );
 			else pendingFile = std::move( bytes ); // (a read of what is typed: when something is)
 		} break;
+		case LUCID_CHANNEL_PROFILE:
+			if ( !profileClient ) break;
+			for ( size_t i = 0; i + 4 <= bytes.size(); i += 4 ) profileSamples.push_back( (uint32_t) bytes[i] | bytes[i + 1] << 8 | bytes[i + 2] << 16 | (uint32_t) bytes[i + 3] << 24 );
+			break;
 		case LUCID_CHANNEL_SHOT: {
 			if ( !shotClient ) break;
 			std::vector<uint8_t> rgb;
@@ -284,6 +289,10 @@ void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
 					programRunning = false;
 					say( "the program exited (" + std::to_string( code ) + ")" );
 					endRun( "X " + std::to_string( code ) );
+				} break;
+				case LUCID_CONTROL_PROFILED: {
+					const uint32_t taken = r.u32(), lost = r.u32();
+					endProfile( taken, lost );
 				} break;
 				case LUCID_CONTROL_RUNNING: {
 					char text[48];
@@ -444,6 +453,10 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 			if ( shotClient == e.client ) shotClient = 0;
 			if ( pingClient == e.client ) pingClient = 0;
 			if ( runClient == e.client ) runClient = 0;
+			if ( profileClient == e.client ) {
+				profileClient = 0;
+				if ( lucid_link_ready( &link ) && link.peer.role == LUCID_ROLE_PROGRAM ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_PROFILE, 0, 0, 0, 0 } );
+			}
 			dropClient( e.client );
 		} break;
 		case Event::ClientBytes: {
@@ -538,6 +551,20 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		Writer w;
 		w.u8( LUCID_CONTROL_PING ).u32( now );
 		queue( LUCID_CHANNEL_CONTROL, std::move( w.bytes ) );
+	} else if ( command.rfind( "profile ", 0 ) == 0 ) {
+		// "profile <seconds> [<samples a second>]"
+		unsigned seconds = 0, rate = 1000;
+		if ( std::sscanf( command.c_str() + 8, "%u %u", &seconds, &rate ) < 1 || !seconds || !rate || rate > 20000 ) { reply( c.id, "error profile <seconds> [<samples a second, up to 20000>]" ); return; }
+		if ( !ready || link.peer.role != LUCID_ROLE_PROGRAM ) { reply( c.id, "error no lucid program to profile" ); return; }
+		if ( profileClient ) { reply( c.id, "error a profile is already going" ); return; }
+		profileClient = c.id;
+		profileSamples.clear();
+		profileRate = rate;
+		profileStopAt = now + seconds * 1000;
+		profileEndBy = 0;
+		Writer w;
+		w.u8( LUCID_CONTROL_PROFILE ).u32( rate );
+		queue( LUCID_CHANNEL_CONTROL, std::move( w.bytes ) );
 	} else if ( command == "shot" ) {
 		if ( !ready || link.peer.role != LUCID_ROLE_PROGRAM ) { reply( c.id, "error no program to take it" ); return; }
 		shotClient = c.id;
@@ -548,7 +575,7 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		os::sendAll( c.socket, recent.data(), recent.size() );
 		c.logStream = true;
 	} else {
-		reply( c.id, "error commands: push <name> <bytes>, status, reboot, exit, ping, shot, log" );
+		reply( c.id, "error commands: push|run <name> <bytes>, status, reboot, exit, ping, shot, log, profile <seconds> [<rate>]" );
 	}
 }
 
@@ -579,6 +606,34 @@ void Daemon::finishPush( bool ok, const std::string& text ) {
 	push.reset();
 }
 
+// a profile's end: its samples counted by function (the pushed program's), the most first, as the client's answer: "ok <bytes>", then them
+void Daemon::endProfile( uint32_t taken, uint32_t lost ) {
+	if ( !profileClient ) return;
+	std::map<std::string, uint32_t> counts;
+	for ( const uint32_t pc : profileSamples ) {
+		std::string name = nameOf( functions, pc );
+		name = name.empty() ? ( ( pc & 0x1FFFFFFF ) < 0x0C010000 ? "(the BIOS or the stub)" : "(no function known)" ) : name.substr( 0, name.rfind( '+' ) );
+		++counts[name];
+	}
+	std::vector<std::pair<uint32_t, std::string>> rows;
+	for ( auto& [ name, n ] : counts ) rows.push_back( { n, name } );
+	std::sort( rows.begin(), rows.end(), []( const auto& a, const auto& b ) { return a.first != b.first ? a.first > b.first : a.second < b.second; } );
+	char line[160];
+	std::snprintf( line, sizeof( line ), "%u samples at %u a second (%u lost)%s\n", (unsigned) profileSamples.size(), (unsigned) profileRate, (unsigned) lost,
+	               functions.empty() ? ", no functions known: the program was not pushed by this daemon, or was stripped" : "" );
+	std::string text = line;
+	(void) taken;
+	for ( size_t i = 0; i < rows.size() && i < 40; ++i ) {
+		std::snprintf( line, sizeof( line ), "%6.1f %% %8u  ", 100.0 * rows[i].first / std::max<size_t>( profileSamples.size(), 1 ), (unsigned) rows[i].first );
+		text += line + rows[i].second + "\n";
+	}
+	if ( rows.size() > 40 ) text += "(" + std::to_string( rows.size() - 40 ) + " more)\n";
+	const std::vector<uint8_t> bytes( text.begin(), text.end() );
+	reply( profileClient, "ok " + std::to_string( bytes.size() ), &bytes );
+	profileClient = 0;
+	profileEndBy = 0;
+}
+
 // a run's end: "X <code>", or "E <why>" if lucid can't say; its client let go
 void Daemon::endRun( const std::string& line ) {
 	if ( !runClient ) return;
@@ -594,6 +649,17 @@ void Daemon::checkDeadlines( uint32_t now ) {
 	if ( shotClient && passed( shotDeadline ) ) { reply( shotClient, "error no shot came" ); shotClient = 0; }
 	if ( pingClient && passed( pingSent + 5000 ) ) { reply( pingClient, "error no answer" ); pingClient = 0; }
 	if ( runClient && runEndBy && passed( runEndBy ) ) endRun( "E the console started again without the program saying it ended" );
+	if ( profileClient && profileStopAt && passed( profileStopAt ) ) {
+		profileStopAt = 0;
+		profileEndBy = now + 10000;
+		Writer w;
+		w.u8( LUCID_CONTROL_PROFILE ).u32( 0 );
+		queue( LUCID_CHANNEL_CONTROL, std::move( w.bytes ) );
+	}
+	if ( profileClient && profileEndBy && passed( profileEndBy ) ) {
+		reply( profileClient, "error the program did not say its profile ended" );
+		profileClient = 0;
+	}
 	// (a reboot gone out, and a moment for it to be sent again if it was lost)
 	if ( rebootSent && outgoing.empty() && passed( rebootSent + 500 ) ) {
 		rebootSent = 0;

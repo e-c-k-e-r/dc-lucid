@@ -6,6 +6,7 @@
 // - file: dcload's syscalls, as requests from the console and replies from the PC
 // - upload: a program, as records written where they say, then run
 // - shot: a header, then the pixels
+// - profile: where a profiled program was at each sample: u32 program counters, as many as a message holds
 // - GDB: the remote protocol's bytes as they are, both ways (KallistiOS's stub frames and acknowledges its own packets). From the PC while
 //   a program runs, a packet or 0x03 stops it; an empty message says the debugger went away (a wait for its bytes ends with none, or the
 //   stub would wait for ever after a detach)
@@ -28,6 +29,8 @@ enum {
 	LUCID_CONTROL_RESULT = 7,  // console -> PC: i32 code (0 good), then text: how an upload or a request ended
 	LUCID_CONTROL_EXITED = 8,  // stub -> PC: i32 the program's exit code
 	LUCID_CONTROL_RUNNING = 9, // stub -> PC: u32 entry: a program was started
+	LUCID_CONTROL_PROFILE = 10, // PC -> program: u32 samples a second (0: stop; its last samples, then PROFILED)
+	LUCID_CONTROL_PROFILED = 11, // program -> PC: u32 samples taken, u32 lost (no room for them before they were sent)
 };
 
 // file: a request is u32 id, u8 command (dcload's, below), then its arguments; a reply is u32 id, i32 result, then its data

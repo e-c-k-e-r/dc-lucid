@@ -1,6 +1,6 @@
 // the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
-// a push to the stub and through a running program (packed, when the stub can unpack), a run, console lines, GDB's bytes, a shot, a
-// reboot, the control port's answers. And the console's unpacking against the PC's packing
+// a push to the stub and through a running program (packed, when the stub can unpack), a run, a crash named, console lines, GDB's
+// bytes, a shot, a profile, a reboot, the control port's answers. And the console's unpacking against the PC's packing
 #include "../src/host/bytes.h"
 #include "../src/host/daemon.h"
 #include "../src/host/pack.h"
@@ -520,6 +520,38 @@ int main() {
 		os::closeSocket( s );
 		CHECK( loaded );
 		CHECK( got == "ok loaded\nL6\nhello\nX 9\n" );
+	}
+
+	// a profile of a program: its samples, counted by the pushed program's functions (main; step(int) at 0x8c010100)
+	{
+		f.start( LUCID_ROLE_PROGRAM );
+		CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+		f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=program" ) != std::string::npos; } );
+		f.control.clear();
+		std::vector<uint8_t> report;
+		std::atomic<bool> answered{ false };
+		std::string profiled;
+		std::thread asking( [&] {
+			profiled = command( daemon.boundControl, "profile 1 100", nullptr, &report );
+			answered = true;
+		} );
+		const auto profiles = [&] { return std::count( f.control.begin(), f.control.end(), LUCID_CONTROL_PROFILE ); };
+		CHECK( f.until( [&] { return profiles() >= 1; } ) );
+		Writer samples;
+		samples.u32( 0x8c010004 ).u32( 0x8c010008 ).u32( 0x8c010104 ).u32( 0x8c004000 );
+		f.send( LUCID_CHANNEL_PROFILE, samples.bytes );
+		CHECK( f.until( [&] { return profiles() >= 2; }, 3000 ) ); // (its stop, a second on)
+		Writer done;
+		done.u8( LUCID_CONTROL_PROFILED ).u32( 4 ).u32( 0 );
+		f.send( LUCID_CHANNEL_CONTROL, done.bytes );
+		f.until( [&] { return answered.load(); }, 3000 );
+		asking.join();
+		const std::string text( report.begin(), report.end() );
+		CHECK( profiled.rfind( "ok ", 0 ) == 0 );
+		CHECK( text.rfind( "4 samples at 100 a second (0 lost)\n", 0 ) == 0 );
+		CHECK( text.find( "  50.0 %        2  main\n" ) != std::string::npos );
+		CHECK( text.find( "  25.0 %        1  step(int)\n" ) != std::string::npos );
+		CHECK( text.find( "  25.0 %        1  (the BIOS or the stub)\n" ) != std::string::npos );
 	}
 
 	// a reboot: once it has gone out, the session is over (a rebooting console says nothing), until the console says HELLO again

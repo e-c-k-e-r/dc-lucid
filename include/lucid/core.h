@@ -36,6 +36,7 @@ enum {
 	LUCID_CHANNEL_UPLOAD = 4,
 	LUCID_CHANNEL_SHOT = 5,
 	LUCID_CHANNEL_GDB = 6,
+	LUCID_CHANNEL_PROFILE = 7,
 	LUCID_CHANNEL_USER = 16, // and on: a program's own
 };
 

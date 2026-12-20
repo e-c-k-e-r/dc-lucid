@@ -118,6 +118,40 @@ static struct {
 	int32_t result;
 } file;
 
+// a profile: where the program was each time TMU1 (a timer KallistiOS leaves to programs) ran out, kept for the link thread to send
+#define SAMPLES 2048
+static volatile uint32_t samples[SAMPLES];
+static volatile uint32_t sampleHead = 0, sampleTail = 0, sampled = 0, sampleLost = 0;
+static volatile uint32_t profileAsked = 0xFFFFFFFFu; // (a rate asked for, 0 a stop; none, all ones)
+static int profiling = 0, profileEnding = 0;
+
+static void onSample( irq_t source, irq_context_t* context, void* data ) {
+	(void) source;
+	(void) data;
+	timer_clear( TMU1 );
+	const uint32_t next = ( sampleHead + 1 ) & ( SAMPLES - 1 );
+	if ( next == sampleTail ) ++sampleLost;
+	else {
+		samples[sampleHead] = context->pc;
+		sampleHead = next;
+	}
+	++sampled;
+}
+
+// (from the link thread: started at a rate, or stopped, answered with PROFILED once what was taken has gone)
+static void profile( uint32_t rate ) {
+	timer_disable_ints( TMU1 );
+	timer_stop( TMU1 );
+	profileEnding = !rate;
+	profiling = 0;
+	if ( !rate ) return;
+	sampleHead = sampleTail = sampled = sampleLost = 0;
+	irq_set_handler( EXC_TMU1_TUNI1, onSample, NULL );
+	timer_prime( TMU1, rate, 1 );
+	timer_start( TMU1 );
+	profiling = 1;
+}
+
 // a shot of what is displayed, a frame at a time
 static struct { int active; uint32_t width, height, stride, words, gap, sof[2], interlaced, at, total; uint8_t header[8]; } shot;
 
@@ -157,6 +191,9 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 				case LUCID_CONTROL_REBOOT: arch_reboot();
 				case LUCID_CONTROL_EXIT: exitAsked = 1; break;
 				case LUCID_CONTROL_SHOT: shotAsked = 1; break;
+				case LUCID_CONTROL_PROFILE:
+					if ( size >= 5 ) profileAsked = (uint32_t) data[1] | data[2] << 8 | data[3] << 16 | (uint32_t) data[4] << 24;
+					break;
 				case LUCID_CONTROL_PING:
 					if ( size >= 5 ) {
 						uint8_t pong[5] = { LUCID_CONTROL_PONG, data[1], data[2], data[3], data[4] };
@@ -236,10 +273,10 @@ static void pump( uint32_t now ) {
 	static int turn = 0;
 	if ( !lucid_link_ready( &link_ ) ) return;
 	const size_t payload = lucid_link_payload( &link_ );
-	for ( int idle = 0; idle < 5 && lucid_link_space( &link_ ); ) {
+	for ( int idle = 0; idle < 6 && lucid_link_space( &link_ ); ) {
 		size_t n = 0;
 		uint8_t channel = 0, flags = LUCID_END;
-		switch ( turn = ( turn + 1 ) % 5 ) {
+		switch ( turn = ( turn + 1 ) % 6 ) {
 			case 0: n = ringRead( &logRing, frame, payload ); channel = LUCID_CHANNEL_LOG; break;
 			case 1: n = ringRead( &consoleOut, frame, payload ); channel = LUCID_CHANNEL_CONSOLE; break;
 			case 2: n = ringRead( &gdbOut, frame, payload ); channel = LUCID_CHANNEL_GDB; break;
@@ -259,6 +296,23 @@ static void pump( uint32_t now ) {
 				n = shotBytes( frame, payload );
 				if ( shot.at < shot.total ) flags = 0;
 				else shot.active = 0;
+				break;
+			case 5:
+				channel = LUCID_CHANNEL_PROFILE;
+				while ( n + 4 <= payload && sampleTail != sampleHead ) {
+					const uint32_t pc = samples[sampleTail];
+					for ( int b = 0; b < 4; ++b ) frame[n++] = (uint8_t) ( pc >> ( 8 * b ) );
+					sampleTail = ( sampleTail + 1 ) & ( SAMPLES - 1 );
+				}
+				// (stopped, and all of it sent: how many there were)
+				if ( !n && profileEnding ) {
+					const uint32_t counts[2] = { sampled, sampleLost };
+					channel = LUCID_CHANNEL_CONTROL;
+					frame[n++] = LUCID_CONTROL_PROFILED;
+					for ( int k = 0; k < 2; ++k )
+						for ( int b = 0; b < 4; ++b ) frame[n++] = (uint8_t) ( counts[k] >> ( 8 * b ) );
+					profileEnding = 0;
+				}
 				break;
 		}
 		if ( n == 0 ) { ++idle; continue; }
@@ -284,6 +338,11 @@ static void* linkThread( void* p ) {
 		lastNow = (uint32_t) timer_ms_gettime64();
 		service( lastNow );
 		// (GDB's stub, installed by the first: from then on a crash waits for GDB, as it does after the program's own gdb_init)
+		if ( profileAsked != 0xFFFFFFFFu ) {
+			const uint32_t rate = profileAsked;
+			profileAsked = 0xFFFFFFFFu;
+			profile( rate );
+		}
 		if ( breakAsked ) {
 			breakAsked = 0;
 			if ( gdbSeen ) gdb_breakpoint();
@@ -507,6 +566,12 @@ void lucid_shutdown( void ) {
 	// (what is queued, out first: a little while)
 	for ( int i = 0; i < 100 && ( ringUsed( &logRing ) || !lucid_link_idle( &link_ ) || ringUsed( &tx ) ) && lucid_link_ready( &link_ ); ++i ) thd_sleep( 5 );
 	running = 0;
+	if ( profiling ) {
+		timer_disable_ints( TMU1 );
+		timer_stop( TMU1 );
+		irq_set_handler( EXC_TMU1_TUNI1, NULL, NULL );
+		profiling = 0;
+	}
 	if ( thread && thd_get_current() != thread ) thd_join( thread, NULL ); // (ended from the link thread itself: it is going)
 	thread = NULL;
 	dcload_syscall_set( NULL );

@@ -99,6 +99,11 @@ private:
 	// (a run's client: given the log, framed, and how the program ended; by when the stub, back, should have said that it did)
 	int runClient = 0;
 	uint32_t runEndBy = 0;
+	// (a profile's client, its samples so far, when to stop it, and by when its end should be told)
+	int profileClient = 0;
+	std::vector<uint32_t> profileSamples;
+	uint32_t profileRate = 0, profileStopAt = 0, profileEndBy = 0;
+	void endProfile( uint32_t taken, uint32_t lost );
 	bool programRunning = false; // (under the stub: a program that is not lucid's, which only a reboot stops)
 	uint32_t pingSent = 0, shotDeadline = 0;
 	uint32_t rebootSent = 0; // (a reboot asked for, when; 0 none: once it has gone out, the session is over)

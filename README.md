@@ -36,6 +36,7 @@ Adapter can be another.
     lucid push program.elf                                      # a running program is asked to exit first (or the console rebooted)
     lucid run program.elf --timeout 60                          # pushed, its log until it ends, its exit code as lucid's (for scripts)
     lucid log | console | shot screen.png | status | ping | reboot | exit
+    lucid profile 10                                            # where a liblucid program spends its time, by function
     sh-elf-gdb program.elf -ex "target remote 127.0.0.1:7772"
 
 When a pushed program crashes, the daemon names the addresses in KallistiOS's report of it (its PC, PR and stack trace) from the
