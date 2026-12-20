@@ -20,7 +20,7 @@ Adapter can be another.
 
 ## Build
 
-    git submodule update --init                                 # deps/lz4: uploads packed (without it, they go as they are)
+    git submodule update --init                                 # deps/lz4, deps/xz: uploads packed (without them, they go as they are)
     cmake -S . -B build && cmake --build build                  # the PC's: lucid and the tests
 
     source $KOS_BASE/environ.sh                                 # the console's: the loader, liblucid and the test programs
