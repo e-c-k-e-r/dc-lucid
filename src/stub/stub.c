@@ -1,6 +1,6 @@
 // lucid's stub: resident at 0x8c004000 (dcload's place), no OS, the serial port polled with interrupts masked. It takes programs from the PC
-// (written where they say, through the uncached area), runs them, and while one runs answers its dcload syscalls over the link: KallistiOS
-// finds dcload's magic, so the program's console output, /pc and GDB come here. A program's EXIT syscall brings it back
+// (written where they say, through the cache, written back before one runs), runs them, and while one runs answers its dcload syscalls over
+// the link: KallistiOS finds dcload's magic, so the program's console output, /pc and GDB come here. A program's EXIT syscall brings it back
 #include <lucid/core.h>
 #include <lucid/messages.h>
 #include <lucid/unpack.h>
@@ -25,8 +25,10 @@ static lucid_link channelLink;
 static volatile int running = 0;
 static uint32_t session = 0;
 
-// (P2: the same memory, uncached)
+// (P2: the same memory, uncached; P1: cached. A program's memory is written through the cache, as everything else the stub does with it:
+// every way into the stub writes the cache back first, and so does running a program)
 #define UNCACHED( a ) ( ( a ) | 0xA0000000u )
+#define CACHED( a ) ( ( a ) | 0x80000000u )
 static void purgeCaches( void ) { ( (void ( * )( void )) UNCACHED( ( (uint32_t) &lucid_cache_purge ) & 0x1FFFFFFFu ) )(); }
 
 // a millisecond clock from how often the idle loop goes round, counted against TMU2 once at the start (the timers are a program's while it runs)
@@ -35,8 +37,9 @@ static inline void tick( void ) {
 	if ( ++sub >= perMs ) { sub = 0; ++ms; }
 }
 
-// what was received while a frame was being written (the FIFO holds 16 bytes)
-static uint8_t ring[4096];
+// what was received and not yet taken (the FIFO holds 16 bytes): more than a window's frames, which wait here whole when unpacking is slower
+// than the port
+static uint8_t ring[8192];
 static uint32_t ringHead = 0, ringTail = 0;
 static inline void drainReceive( void ) {
 	int c;
@@ -215,7 +218,7 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			const uint32_t address = get32( m + 1 ), n = (uint32_t) size - 5;
 			if ( !inRam( address, n ) ) { upload.bad = 1; break; }
 			// (a piece at a time, the FIFO read between: 16 bytes last 205 us at 781,250 baud)
-			uint8_t* to = (uint8_t*) UNCACHED( address & 0x1FFFFFFFu );
+			uint8_t* to = (uint8_t*) CACHED( address & 0x1FFFFFFFu );
 			for ( uint32_t at = 0; at < n; at += 128 ) {
 				const uint32_t k = n - at < 128 ? n - at : 128;
 				memcpy( to + at, m + 5 + at, k );
@@ -228,7 +231,7 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			if ( !upload.active || size < 9 ) break;
 			const uint32_t address = get32( m + 1 ), n = get32( m + 5 );
 			if ( !inRam( address, n ) ) { upload.bad = 1; break; }
-			uint8_t* to = (uint8_t*) UNCACHED( address & 0x1FFFFFFFu );
+			uint8_t* to = (uint8_t*) CACHED( address & 0x1FFFFFFFu );
 			for ( uint32_t at = 0; at < n; at += 256 ) {
 				memset( to + at, 0, n - at < 256 ? n - at : 256 );
 				drainReceive();
@@ -238,7 +241,7 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			if ( !upload.active || size < 10 ) break;
 			const uint32_t address = get32( m + 2 ), n = get32( m + 6 );
 			if ( !inRam( address, n ) ) { upload.bad = 1; break; }
-			lucid_unpack_begin( &unpack, m[1], (uint8_t*) UNCACHED( address & 0x1FFFFFFFu ), n );
+			lucid_unpack_begin( &unpack, m[1], (uint8_t*) CACHED( address & 0x1FFFFFFFu ), n );
 		} break;
 		case LUCID_UPLOAD_MORE: {
 			if ( !upload.active ) break;
