@@ -20,7 +20,7 @@ static const char* USAGE =
 	"lucid [--at HOST:PORT] shot OUT.png         the program's screen\n"
 	"lucid [--at HOST:PORT] log                  its log as it comes\n"
 	"lucid [--at HOST:PORT] console              its console's lines, both ways (the daemon's control port + 1)\n"
-	"  (--at, or LUCID_AT: the daemon's control port, 127.0.0.1:7770 by default; GDB: target remote HOST:7772)\n";
+	"  (--at, before or after the command, or LUCID_AT: the daemon's control port, 127.0.0.1:7770 by default; GDB: target remote HOST:7772)\n";
 
 static Daemon* serving = nullptr;
 static void interrupted( int ) { if ( serving ) serving->stop(); }
@@ -146,9 +146,16 @@ int main( int argc, char** argv ) {
 	std::signal( SIGPIPE, SIG_IGN );
 #endif
 	std::string at = std::getenv( "LUCID_AT" ) ? std::getenv( "LUCID_AT" ) : "127.0.0.1:7770";
-	int i = 1;
-	if ( i + 1 < argc && std::strcmp( argv[i], "--at" ) == 0 ) { at = argv[i + 1]; i += 2; }
-	if ( i >= argc || std::strcmp( argv[i], "--help" ) == 0 || std::strcmp( argv[i], "-h" ) == 0 ) { std::fputs( USAGE, stderr ); return i >= argc ? 2 : 0; }
-	if ( std::strcmp( argv[i], "serve" ) == 0 ) return serve( argc - i - 1, argv + i + 1 );
-	return ask( at, argc - i, argv + i );
+	// (--at before the command or anywhere after it; serve has none)
+	std::vector<char*> words;
+	for ( int i = 1; i < argc; ++i ) {
+		const bool serving = !words.empty() && std::strcmp( words[0], "serve" ) == 0;
+		if ( serving || std::strcmp( argv[i], "--at" ) != 0 ) words.push_back( argv[i] );
+		else if ( i + 1 < argc ) at = argv[++i];
+		else { std::fputs( USAGE, stderr ); return 2; }
+	}
+	const int n = (int) words.size();
+	if ( n == 0 || std::strcmp( words[0], "--help" ) == 0 || std::strcmp( words[0], "-h" ) == 0 ) { std::fputs( USAGE, stderr ); return n == 0 ? 2 : 0; }
+	if ( std::strcmp( words[0], "serve" ) == 0 ) return serve( n - 1, words.data() + 1 );
+	return ask( at, n, words.data() );
 }
