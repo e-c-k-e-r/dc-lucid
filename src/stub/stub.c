@@ -313,6 +313,26 @@ static void newScreen( void ) {
 	show();
 }
 
+// memory read or written for the PC (memory channel): a read answered from the stub's own turns, a write as it comes
+static struct { int read, due, open; uint32_t address, size, at; int32_t status; } memory;
+
+static uint8_t* memoryAt( uint32_t address, uint32_t size, int writing ) {
+	const uint32_t p = address & 0x1FFFFFFFu;
+	if ( p + size < p ) return NULL;
+	if ( p >= ( writing ? 0x0C010000u : 0x0C000000u ) && p + size <= 0x0D000000u ) return (uint8_t*) CACHED( p );
+	if ( p >= 0x05000000u && p + size <= 0x05800000u ) return (uint8_t*) UNCACHED( p ); // (video memory's 32-bit area)
+	return NULL;
+}
+
+static void answerMemory( void ) {
+	uint8_t head[8];
+	const uint8_t* bytes = memory.read ? memoryAt( memory.address, memory.size, 0 ) : NULL;
+	put32( head, memory.address );
+	put32( head + 4, (uint32_t) ( memory.read && !bytes ? -1 : memory.status ) );
+	memory.due = 0;
+	sendMessage( LUCID_CHANNEL_MEMORY, head, 8, bytes, bytes ? memory.size : 0, 2000 );
+}
+
 static void reboot( void ) {
 	scif_drain();
 	( (void ( * )( void )) 0xA0000000u )();
@@ -348,12 +368,40 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 			if ( data[0] == LUCID_CONTROL_REBOOT ) reboot();
 			// (a program that is not lucid's own cannot be asked to stop: the console starts again instead)
 			if ( data[0] == LUCID_CONTROL_EXIT && running ) reboot();
+			if ( data[0] == LUCID_CONTROL_PEEK && size >= 9 ) {
+				memory.address = get32( data + 1 );
+				memory.size = get32( data + 5 );
+				memory.read = memory.due = 1;
+			}
 			if ( data[0] == LUCID_CONTROL_PING && size >= 5 ) {
 				uint8_t pong[5] = { LUCID_CONTROL_PONG };
 				memcpy( pong + 1, data + 1, 4 );
 				lucid_link_send( &channelLink, LUCID_CHANNEL_CONTROL, LUCID_END, pong, 5, ms );
 			}
 			break;
+		case LUCID_CHANNEL_MEMORY: {
+			// (a write: its address first, then its bytes over as many frames as it takes; answered once it is all here)
+			size_t at = 0;
+			if ( !memory.open ) {
+				if ( size < 4 ) break;
+				memory.address = memory.at = get32( data );
+				memory.status = 0;
+				memory.open = 1;
+				at = 4;
+			}
+			uint8_t* to = memoryAt( memory.at, (uint32_t) ( size - at ), 1 );
+			if ( !to || running ) memory.status = -1;
+			else
+				for ( size_t k = 0; at + k < size; k += 256 ) {
+					memcpy( to + k, data + at + k, size - at - k < 256 ? size - at - k : 256 );
+					drainReceive();
+				}
+			memory.at += (uint32_t) ( size - at );
+			if ( flags & LUCID_END ) {
+				memory.open = memory.read = 0;
+				memory.due = 1;
+			}
+		} break;
 		default: break; // (console lines: a program that is not lucid's has none)
 	}
 	return 0;
@@ -542,6 +590,7 @@ static void loop( void ) {
 	for ( ;; ) {
 		service();
 		show();
+		if ( memory.due ) answerMemory();
 		if ( runEntry ) {
 			const uint32_t entry = runEntry;
 			runEntry = 0;

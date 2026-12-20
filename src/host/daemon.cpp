@@ -198,6 +198,7 @@ void Daemon::sessionStarted( const lucid_hello& peer ) {
 	if ( shotClient ) { reply( shotClient, "error the console started again" ); shotClient = 0; }
 	if ( runClient && peer.role == LUCID_ROLE_STUB ) runEndBy = os::millis() + 6000; // (its EXITED, unless it was rebooted)
 	if ( profileClient ) { reply( profileClient, "error the console started again" ); profileClient = 0; }
+	if ( memoryClient ) { reply( memoryClient, "error the console started again" ); memoryClient = 0; }
 	if ( push ) {
 		if ( push->uploading ) finishPush( false, "the console started again during the upload" );
 		else if ( peer.role == LUCID_ROLE_STUB ) startUpload( os::millis() );
@@ -284,6 +285,19 @@ void Daemon::message( uint8_t channel, std::vector<uint8_t> bytes ) {
 			std::vector<uint8_t> answer;
 			if ( files.handle( bytes, answer ) ) queue( LUCID_CHANNEL_FILE, std::move( answer ) );
 			else pendingFile = std::move( bytes ); // (a read of what is typed: when something is)
+		} break;
+		case LUCID_CHANNEL_MEMORY: {
+			if ( !memoryClient ) break;
+			Reader r( bytes );
+			r.u32();
+			const int32_t status = r.i32();
+			if ( r.bad || status != 0 ) reply( memoryClient, "error refused: not memory to be read or written there (main RAM; written past 0x8c010000; video memory's 32-bit area, 0xa5000000)" );
+			else if ( !memoryRead ) reply( memoryClient, "ok" );
+			else {
+				const std::vector<uint8_t> data( r.here(), r.here() + r.left() );
+				reply( memoryClient, "ok " + std::to_string( data.size() ), &data );
+			}
+			memoryClient = 0;
 		} break;
 		case LUCID_CHANNEL_PROFILE:
 			if ( !profileClient ) break;
@@ -481,6 +495,7 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 			if ( shotClient == e.client ) shotClient = 0;
 			if ( pingClient == e.client ) pingClient = 0;
 			if ( runClient == e.client ) runClient = 0;
+			if ( memoryClient == e.client ) memoryClient = 0;
 			if ( profileClient == e.client ) {
 				profileClient = 0;
 				if ( lucid_link_ready( &link ) && link.peer.role == LUCID_ROLE_PROGRAM ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_PROFILE, 0, 0, 0, 0 } );
@@ -529,8 +544,8 @@ void Daemon::onEvent( Event& e, uint32_t now ) {
 }
 
 void Daemon::onControlLine( Client& c, const std::string& line, uint32_t now ) {
-	// "push <name> <bytes>" or "run <name> <bytes>": the bytes follow
-	if ( line.rfind( "push ", 0 ) == 0 || line.rfind( "run ", 0 ) == 0 ) {
+	// "push <name> <bytes>", "run <name> <bytes>" or "write <address> <bytes>": the bytes follow
+	if ( line.rfind( "push ", 0 ) == 0 || line.rfind( "run ", 0 ) == 0 || line.rfind( "write ", 0 ) == 0 ) {
 		const size_t space = line.rfind( ' ' ), name = line.find( ' ' ) + 1;
 		const std::string size = line.substr( space + 1 );
 		if ( space <= name || size.empty() || size.find_first_not_of( "0123456789" ) != std::string::npos ) { reply( c.id, "error push|run <name> <bytes>, then the bytes" ); return; }
@@ -579,6 +594,23 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		Writer w;
 		w.u8( LUCID_CONTROL_PING ).u32( now );
 		queue( LUCID_CHANNEL_CONTROL, std::move( w.bytes ) );
+	} else if ( command.rfind( "read ", 0 ) == 0 || command.rfind( "write ", 0 ) == 0 ) {
+		// "read <address> <size>"; "write <address>" with its bytes
+		const bool reading = command[0] == 'r';
+		char* end = nullptr;
+		const uint32_t address = (uint32_t) std::strtoul( command.c_str() + ( reading ? 5 : 6 ), &end, 0 );
+		const uint32_t size = reading ? (uint32_t) std::strtoul( end, nullptr, 0 ) : (uint32_t) payload.size();
+		if ( !size || size > ( 16u << 20 ) ) { reply( c.id, "error read <address> <size, up to 16 MB>; write <address> <bytes>, then them" ); return; }
+		if ( !ready ) { reply( c.id, "error no console" ); return; }
+		if ( link.peer.role == LUCID_ROLE_STUB && programRunning ) { reply( c.id, "error a program not lucid's runs: nothing to read or write memory while it does (GDB can)" ); return; }
+		if ( memoryClient ) { reply( c.id, "error a memory read or write is already going" ); return; }
+		memoryClient = c.id;
+		memoryRead = reading;
+		memoryDeadline = now + 10000 + size / 40; // (the link's 78 KB/s, and room)
+		Writer w;
+		if ( reading ) w.u8( LUCID_CONTROL_PEEK ).u32( address ).u32( size );
+		else w.u32( address ).raw( payload.data(), payload.size() );
+		queue( reading ? LUCID_CHANNEL_CONTROL : LUCID_CHANNEL_MEMORY, std::move( w.bytes ) );
 	} else if ( command.rfind( "profile ", 0 ) == 0 ) {
 		// "profile <seconds> [<samples a second>]"
 		unsigned seconds = 0, rate = 1000;
@@ -603,7 +635,7 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		os::sendAll( c.socket, recent.data(), recent.size() );
 		c.logStream = true;
 	} else {
-		reply( c.id, "error commands: push|run <name> <bytes>, status, reboot, exit, ping, shot, log, profile <seconds> [<rate>]" );
+		reply( c.id, "error commands: push|run <name> <bytes>, status, reboot, exit, ping, shot, log, profile <seconds> [<rate>], read <address> <size>, write <address> <bytes>" );
 	}
 }
 
@@ -677,6 +709,7 @@ void Daemon::checkDeadlines( uint32_t now ) {
 	if ( shotClient && passed( shotDeadline ) ) { reply( shotClient, "error no shot came" ); shotClient = 0; }
 	if ( pingClient && passed( pingSent + 5000 ) ) { reply( pingClient, "error no answer" ); pingClient = 0; }
 	if ( runClient && runEndBy && passed( runEndBy ) ) endRun( "E the console started again without the program saying it ended" );
+	if ( memoryClient && passed( memoryDeadline ) ) { reply( memoryClient, "error the console did not answer" ); memoryClient = 0; }
 	if ( profileClient && profileStopAt && passed( profileStopAt ) ) {
 		profileStopAt = 0;
 		profileEndBy = now + 10000;

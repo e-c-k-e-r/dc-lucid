@@ -37,6 +37,8 @@ Adapter can be another.
     lucid run program.elf --timeout 60                          # pushed, its log until it ends, its exit code as lucid's (for scripts)
     lucid log | console | shot screen.png | status | ping | reboot | exit
     lucid profile 10                                            # where a liblucid program spends its time, by function
+    lucid read 0x8c010000 4096 > dump.bin                       # memory (main RAM, video memory), the stub's or a liblucid program's
+    lucid write 0x8c100000 < data.bin
     sh-elf-gdb program.elf -ex "target remote 127.0.0.1:7772"
 
 When a pushed program crashes, the daemon names the addresses in KallistiOS's report of it (its PC, PR and stack trace) from the

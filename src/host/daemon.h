@@ -100,6 +100,10 @@ private:
 	int runClient = 0;
 	uint32_t runEndBy = 0;
 	// (a profile's client, its samples so far, when to stop it, and by when its end should be told)
+	// (a memory read's or write's client, and by when it should be answered)
+	int memoryClient = 0;
+	bool memoryRead = false;
+	uint32_t memoryDeadline = 0;
 	int profileClient = 0;
 	std::vector<uint32_t> profileSamples;
 	uint32_t profileRate = 0, profileStopAt = 0, profileEndBy = 0;

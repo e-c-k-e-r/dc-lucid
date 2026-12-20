@@ -24,6 +24,8 @@ static const char* USAGE =
 	"lucid [--at HOST:PORT] shot OUT.png         the program's screen\n"
 	"lucid [--at HOST:PORT] profile S [RATE]     where a lucid program spends its time: sampled RATE times a second (1000) for S seconds,\n"
 	"                                            by function (of the program this daemon pushed)\n"
+	"lucid [--at HOST:PORT] read ADDRESS SIZE    memory, to stdout (main RAM; video memory's 32-bit area, 0xa5000000)\n"
+	"lucid [--at HOST:PORT] write ADDRESS        memory, from stdin (main RAM past the stub's 0x8c010000; video memory)\n"
 	"lucid [--at HOST:PORT] log                  its log: the last 16 KB of it, then as it comes\n"
 	"lucid [--at HOST:PORT] console              its console's lines, both ways (the daemon's control port + 1)\n"
 	"  (--at, before or after the command, or LUCID_AT: the daemon's control port, 127.0.0.1:7770 by default; GDB: target remote HOST:7772)\n";
@@ -153,9 +155,15 @@ static int ask( const std::string& at, int argc, char** argv ) {
 	} else if ( command == "shot" && argc < 2 ) {
 		std::fputs( USAGE, stderr );
 		return 2;
-	} else if ( command == "profile" ) {
-		if ( argc < 2 ) { std::fputs( USAGE, stderr ); return 2; }
+	} else if ( command == "profile" || command == "read" ) {
+		if ( argc < ( command == "read" ? 3 : 2 ) ) { std::fputs( USAGE, stderr ); return 2; }
 		for ( int i = 1; i < argc && i < 3; ++i ) request += std::string( " " ) + argv[i];
+	} else if ( command == "write" ) {
+		if ( argc < 2 ) { std::fputs( USAGE, stderr ); return 2; }
+		os::binaryStdio();
+		char buffer[65536];
+		for ( size_t n; ( n = std::fread( buffer, 1, sizeof( buffer ), stdin ) ) > 0; ) payload.insert( payload.end(), buffer, buffer + n );
+		request += std::string( " " ) + argv[1] + " " + std::to_string( payload.size() );
 	}
 	request += "\n";
 	if ( !os::sendAll( s, request.data(), request.size() ) || ( !payload.empty() && !os::sendAll( s, payload.data(), payload.size() ) ) ) {
@@ -165,7 +173,8 @@ static int ask( const std::string& at, int argc, char** argv ) {
 	std::string line;
 	if ( !readLine( s, line ) ) { std::fputs( "lucid: no answer\n", stderr ); return 1; }
 	if ( command == "log" && line == "ok" ) return copyOut( s ); // (stdin not read: closed, it would end the log)
-	if ( command == "profile" && line.rfind( "ok ", 0 ) == 0 ) {
+	if ( ( command == "profile" || command == "read" ) && line.rfind( "ok ", 0 ) == 0 ) {
+		if ( command == "read" ) os::binaryStdio();
 		std::vector<uint8_t> text;
 		if ( !readBytes( s, text, std::strtoul( line.c_str() + 3, nullptr, 10 ) ) ) { std::fputs( "lucid: the profile was cut short\n", stderr ); return 1; }
 		std::fwrite( text.data(), 1, text.size(), stdout );

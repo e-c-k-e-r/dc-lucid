@@ -7,6 +7,9 @@
 // - upload: a program, as records written where they say, then run
 // - shot: a header, then the pixels
 // - profile: where a profiled program was at each sample: u32 program counters, as many as a message holds
+// - memory: from the PC, a write (u32 address, then the bytes); from the console, how a read or a write went (u32 address, i32 0 or
+//   refused: not memory to be read or written there, or nothing to do it; then a read's bytes). Main RAM (written past the stub's
+//   64 KB) and video memory's 32-bit area
 // - GDB: the remote protocol's bytes as they are, both ways (KallistiOS's stub frames and acknowledges its own packets). From the PC while
 //   a program runs, a packet or 0x03 stops it; an empty message says the debugger went away (a wait for its bytes ends with none, or the
 //   stub would wait for ever after a detach)
@@ -31,6 +34,7 @@ enum {
 	LUCID_CONTROL_RUNNING = 9, // stub -> PC: u32 entry: a program was started
 	LUCID_CONTROL_PROFILE = 10, // PC -> program: u32 samples a second (0: stop; its last samples, then PROFILED)
 	LUCID_CONTROL_PROFILED = 11, // program -> PC: u32 samples taken, u32 lost (no room for them before they were sent)
+	LUCID_CONTROL_PEEK = 12,     // PC -> console: u32 address, u32 size: memory read (answered on the memory channel)
 };
 
 // file: a request is u32 id, u8 command (dcload's, below), then its arguments; a reply is u32 id, i32 result, then its data

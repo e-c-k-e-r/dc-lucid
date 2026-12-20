@@ -153,6 +153,29 @@ static void profile( uint32_t rate ) {
 	profiling = 1;
 }
 
+// memory read or written for the PC (the memory channel): a write as it comes, a read and the answers sent from the link thread's turns
+static struct { int open, due, read; uint32_t address, size, at, sent; int32_t status; uint8_t head[8]; const uint8_t* bytes; } memory;
+
+static uint8_t* memoryAt( uint32_t address, uint32_t size, int writing ) {
+	const uint32_t p = address & 0x1FFFFFFFu;
+	if ( p + size < p ) return NULL;
+	if ( p >= ( writing ? 0x0C010000u : 0x0C000000u ) && p + size <= 0x0D000000u ) return (uint8_t*) ( 0x80000000u | p );
+	if ( p >= 0x05000000u && p + size <= 0x05800000u ) return (uint8_t*) ( 0xA0000000u | p ); // (video memory's 32-bit area)
+	return NULL;
+}
+
+static void answerMemory( void ) {
+	memory.bytes = memory.read ? memoryAt( memory.address, memory.size, 0 ) : NULL;
+	const uint32_t status = (uint32_t) ( memory.read && !memory.bytes ? -1 : memory.status );
+	for ( int b = 0; b < 4; ++b ) {
+		memory.head[b] = (uint8_t) ( memory.address >> ( 8 * b ) );
+		memory.head[4 + b] = (uint8_t) ( status >> ( 8 * b ) );
+	}
+	if ( !memory.bytes ) memory.size = 0;
+	memory.sent = 0;
+	memory.due = 1;
+}
+
 // a shot of what is displayed, a frame at a time
 static struct { int active; uint32_t width, height, stride, words, gap, sof[2], interlaced, at, total; uint8_t header[8]; } shot;
 // (packed: its rows in blocks, each packed apart; the PC said it can unpack them, and there was the memory for it)
@@ -194,6 +217,26 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 				}
 			}
 		} break;
+		case LUCID_CHANNEL_MEMORY: {
+			// (a write: its address first, then its bytes over as many frames as it takes; answered once it is all here)
+			if ( memory.due ) return 1; // (one at a time: it comes again)
+			size_t at = 0;
+			if ( !memory.open ) {
+				if ( size < 4 ) break;
+				memory.address = memory.at = (uint32_t) data[0] | data[1] << 8 | data[2] << 16 | (uint32_t) data[3] << 24;
+				memory.status = 0;
+				memory.open = 1;
+				at = 4;
+			}
+			uint8_t* to = memoryAt( memory.at, (uint32_t) ( size - at ), 1 );
+			if ( to ) memcpy( to, data + at, size - at );
+			else memory.status = -1;
+			memory.at += (uint32_t) ( size - at );
+			if ( flags & LUCID_END ) {
+				memory.open = memory.read = 0;
+				answerMemory();
+			}
+		} break;
 		case LUCID_CHANNEL_CONTROL:
 			if ( size < 1 ) break;
 			switch ( data[0] ) {
@@ -202,6 +245,13 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 				case LUCID_CONTROL_SHOT:
 					shotPacking = size >= 3 ? data[2] : 0;
 					shotAsked = 1;
+					break;
+				case LUCID_CONTROL_PEEK:
+					if ( size < 9 || memory.due ) break;
+					memory.address = (uint32_t) data[1] | data[2] << 8 | data[3] << 16 | (uint32_t) data[4] << 24;
+					memory.size = (uint32_t) data[5] | data[6] << 8 | data[7] << 16 | (uint32_t) data[8] << 24;
+					memory.read = 1;
+					answerMemory();
 					break;
 				case LUCID_CONTROL_PROFILE:
 					if ( size >= 5 ) profileAsked = (uint32_t) data[1] | data[2] << 8 | data[3] << 16 | (uint32_t) data[4] << 24;
@@ -336,10 +386,10 @@ static void pump( uint32_t now ) {
 	static int turn = 0;
 	if ( !lucid_link_ready( &link_ ) ) return;
 	const size_t payload = lucid_link_payload( &link_ );
-	for ( int idle = 0; idle < 6 && lucid_link_space( &link_ ); ) {
+	for ( int idle = 0; idle < 7 && lucid_link_space( &link_ ); ) {
 		size_t n = 0;
 		uint8_t channel = 0, flags = LUCID_END;
-		switch ( turn = ( turn + 1 ) % 6 ) {
+		switch ( turn = ( turn + 1 ) % 7 ) {
 			case 0: n = ringRead( &logRing, frame, payload ); channel = LUCID_CHANNEL_LOG; break;
 			case 1: n = ringRead( &consoleOut, frame, payload ); channel = LUCID_CHANNEL_CONSOLE; break;
 			case 2: n = ringRead( &gdbOut, frame, payload ); channel = LUCID_CHANNEL_GDB; break;
@@ -376,6 +426,17 @@ static void pump( uint32_t now ) {
 						for ( int b = 0; b < 4; ++b ) frame[n++] = (uint8_t) ( counts[k] >> ( 8 * b ) );
 					profileEnding = 0;
 				}
+				break;
+			case 6:
+				// (a memory answer: its head, then a read's bytes)
+				if ( !memory.due ) break;
+				channel = LUCID_CHANNEL_MEMORY;
+				while ( n < payload && memory.sent < 8 + memory.size ) {
+					frame[n++] = memory.sent < 8 ? memory.head[memory.sent] : memory.bytes[memory.sent - 8];
+					++memory.sent;
+				}
+				if ( memory.sent < 8 + memory.size ) flags = 0;
+				else memory.due = 0;
 				break;
 		}
 		if ( n == 0 ) { ++idle; continue; }

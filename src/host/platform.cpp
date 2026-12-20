@@ -6,6 +6,9 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <fcntl.h>
+#include <io.h>
+#include <cstdio>
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -24,6 +27,13 @@ bool startup() {
 	return WSAStartup( MAKEWORD( 2, 2 ), &data ) == 0;
 #else
 	return true;
+#endif
+}
+
+void binaryStdio() {
+#ifdef _WIN32
+	_setmode( _fileno( stdin ), _O_BINARY );
+	_setmode( _fileno( stdout ), _O_BINARY );
 #endif
 }
 

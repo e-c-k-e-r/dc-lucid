@@ -1,6 +1,6 @@
 // the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
 // a push to the stub and through a running program (packed, when the stub can unpack), a run, a crash named, console lines, GDB's
-// bytes, a shot, a profile, a reboot, the control port's answers. And the console's unpacking against the PC's packing
+// bytes, shots (packed too), memory read and written, a profile, a reboot, the control port's answers. And the console's unpacking against the PC's packing
 #include "../src/host/bytes.h"
 #include "../src/host/daemon.h"
 #include "../src/host/pack.h"
@@ -44,6 +44,7 @@ struct FakeConsole {
 	std::vector<std::vector<uint8_t>> uploads;  // (upload messages)
 	std::vector<uint8_t> console, gdb;
 	std::vector<uint8_t> control;               // (control types received)
+	std::vector<std::vector<uint8_t>> controls, memory; // (control messages received, whole; and the memory channel's)
 
 	static void onWrite( void* user, const uint8_t* bytes, size_t size ) { (void) !::write( ( (FakeConsole*) user )->fd, bytes, size ); }
 	static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t* data, size_t size ) {
@@ -55,7 +56,10 @@ struct FakeConsole {
 		if ( flags & LUCID_END ) {
 			if ( channel == LUCID_CHANNEL_FILE ) f->files.push_back( m );
 			else if ( channel == LUCID_CHANNEL_UPLOAD ) f->uploads.push_back( m );
-			else if ( channel == LUCID_CHANNEL_CONTROL && !m.empty() ) f->control.push_back( m[0] );
+			else if ( channel == LUCID_CHANNEL_CONTROL && !m.empty() ) {
+				f->control.push_back( m[0] );
+				f->controls.push_back( m );
+			} else if ( channel == LUCID_CHANNEL_MEMORY ) f->memory.push_back( m );
 			m.clear();
 		}
 		return 0;
@@ -599,6 +603,44 @@ int main() {
 		os::closeSocket( s );
 		CHECK( loaded );
 		CHECK( got == "ok loaded\nL6\nhello\nX 9\n" );
+	}
+
+	// memory read and written: the console answers on the memory channel (its address, its status, a read's bytes); refused, an error
+	{
+		f.start( LUCID_ROLE_STUB );
+		CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+		f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=stub" ) != std::string::npos; } );
+		for ( int k = 0; k < 3; ++k ) {
+			f.controls.clear();
+			f.memory.clear();
+			stop = false;
+			stub = std::thread( [&] {
+				if ( k == 0 ) {
+					if ( !f.until( [&] { return !f.controls.empty() && f.controls.back()[0] == LUCID_CONTROL_PEEK; } ) ) return;
+					Reader r( f.controls.back() );
+					r.u8();
+					const uint32_t address = r.u32(), size = r.u32();
+					Writer w;
+					w.u32( address ).i32( 0 );
+					for ( uint32_t i = 0; i < size; ++i ) w.u8( (uint8_t) ( address + i ) );
+					f.send( LUCID_CHANNEL_MEMORY, w.bytes );
+				} else {
+					if ( !f.until( [&] { return !f.memory.empty(); } ) ) return;
+					Writer w;
+					w.u32( 0x8c010000 ).i32( k == 1 ? 0 : -1 );
+					f.send( LUCID_CHANNEL_MEMORY, w.bytes );
+				}
+				f.until( [&] { return stop.load(); }, 3000 );
+			} );
+			std::vector<uint8_t> got;
+			const std::vector<uint8_t> written = { 1, 2, 3, 4 };
+			answer = k == 0 ? command( daemon.boundControl, "read 0x8c010000 8", nullptr, &got ) : command( daemon.boundControl, "write 0x8c010000 4", &written );
+			stop = true;
+			stub.join();
+			if ( k == 0 ) CHECK( answer == "ok 8" && got == std::vector<uint8_t>( { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } ) );
+			if ( k == 1 ) CHECK( answer == "ok" && f.memory.size() == 1 && f.memory[0] == std::vector<uint8_t>( { 0x00, 0x00, 0x01, 0x8c, 1, 2, 3, 4 } ) );
+			if ( k == 2 ) CHECK( answer.rfind( "error refused", 0 ) == 0 );
+		}
 	}
 
 	// a profile of a program: its samples, counted by the pushed program's functions (main; step(int) at 0x8c010100)

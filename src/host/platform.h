@@ -12,6 +12,8 @@ namespace os {
 	constexpr socket_t BAD_SOCKET = -1;
 
 	bool startup();
+	// stdin and stdout as bytes (Windows: not text, whose newlines it would change)
+	void binaryStdio();
 	uint32_t millis();
 	// listening on host:port (port 0: any; boundPort says which)
 	socket_t listenTcp( const std::string& host, uint16_t port, std::string& error, uint16_t* boundPort = nullptr );
