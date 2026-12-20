@@ -76,14 +76,8 @@ static bool readBytes( os::socket_t s, std::vector<uint8_t>& out, size_t size ) 
 	return true;
 }
 
-// both ways between a socket and stdin/stdout, until either closes
-static int pipeThrough( os::socket_t s ) {
-	std::thread in( [s] {
-		char buffer[4096];
-		while ( std::fgets( buffer, sizeof( buffer ), stdin ) ) if ( !os::sendAll( s, buffer, std::strlen( buffer ) ) ) break;
-		os::shutdownSocket( s );
-	} );
-	in.detach();
+// what a socket brings, to stdout, until it closes
+static int copyOut( os::socket_t s ) {
 	char buffer[4096];
 	for ( ;; ) {
 		const long n = os::receive( s, buffer, sizeof( buffer ) );
@@ -92,6 +86,17 @@ static int pipeThrough( os::socket_t s ) {
 		std::fflush( stdout );
 	}
 	return 0;
+}
+
+// both ways between a socket and stdin/stdout, until either closes
+static int pipeThrough( os::socket_t s ) {
+	std::thread in( [s] {
+		char buffer[4096];
+		while ( std::fgets( buffer, sizeof( buffer ), stdin ) ) if ( !os::sendAll( s, buffer, std::strlen( buffer ) ) ) break;
+		os::shutdownSocket( s );
+	} );
+	in.detach();
+	return copyOut( s );
 }
 
 static int ask( const std::string& at, int argc, char** argv ) {
@@ -126,7 +131,7 @@ static int ask( const std::string& at, int argc, char** argv ) {
 	}
 	std::string line;
 	if ( !readLine( s, line ) ) { std::fputs( "lucid: no answer\n", stderr ); return 1; }
-	if ( command == "log" && line == "ok" ) return pipeThrough( s );
+	if ( command == "log" && line == "ok" ) return copyOut( s ); // (stdin not read: closed, it would end the log)
 	if ( command == "shot" && line.rfind( "ok ", 0 ) == 0 ) {
 		std::vector<uint8_t> png;
 		if ( !readBytes( s, png, std::strtoul( line.c_str() + 3, nullptr, 10 ) ) ) { std::fputs( "lucid: the shot was cut short\n", stderr ); return 1; }
