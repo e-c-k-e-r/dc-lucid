@@ -7,6 +7,12 @@
 
 namespace lucid {
 
+// a function of a program's: where it is, how long, its name
+struct Symbol {
+	uint32_t address = 0, size = 0;
+	std::string name;
+};
+
 struct Program {
 	struct Record {
 		uint32_t address = 0;
@@ -17,7 +23,11 @@ struct Program {
 	std::vector<Record> records;
 	size_t bytes = 0;
 	uint32_t crc = 0; // (of every record's bytes, in order)
+	std::vector<Symbol> functions; // (its symbol table's, by address: none if it was stripped)
 };
+
+// an address as the function it is in and how far in ("main+0x1c"); empty if no function has it
+std::string nameOf( const std::vector<Symbol>& functions, uint32_t address );
 
 // an SH-4 little-endian ELF32's PT_LOAD segments; addresses must be in the console's RAM past its loader's 64 KB (0x8c010000-0x8d000000,
 // or the same through another area)

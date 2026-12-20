@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -328,7 +329,54 @@ void Daemon::pump( uint32_t now ) {
 	}
 }
 
+// (a line at a time, so what names a crash's addresses comes right after the line with them)
 void Daemon::log( const uint8_t* data, size_t size ) {
+	size_t from = 0;
+	for ( size_t i = 0; i < size; ++i ) {
+		if ( data[i] != '\n' ) {
+			if ( logLine.size() < 512 ) logLine += (char) data[i];
+			continue;
+		}
+		out( data + from, i + 1 - from );
+		from = i + 1;
+		if ( !logLine.empty() && logLine.back() == '\r' ) logLine.pop_back();
+		nameLine( logLine );
+		logLine.clear();
+	}
+	if ( from < size ) out( data + from, size - from );
+}
+
+// KallistiOS's word of a crash (its exception's PC and PR, and stack traces, as assertions and panics give them too), named
+void Daemon::nameLine( const std::string& line ) {
+	if ( functions.empty() ) return;
+	const auto named = [this]( const char* what, const std::string& hex ) {
+		const std::string name = nameOf( functions, (uint32_t) std::strtoul( hex.c_str(), nullptr, 16 ) );
+		if ( !name.empty() ) note( std::string( "lucid: " ) + what + " " + hex + " " + name + "\n" );
+	};
+	size_t at;
+	if ( line.rfind( "Unhandled exception: PC ", 0 ) == 0 ) named( "PC", line.substr( 24, 8 ) );
+	else if ( line.rfind( " SR ", 0 ) == 0 && ( at = line.find( " PR " ) ) != std::string::npos ) named( "PR", line.substr( at + 4, 8 ) );
+	else if ( line.find( "-------- Stack Trace" ) != std::string::npos ) {
+		inTrace = true;
+		trace.clear();
+	} else if ( inTrace && line.find( "End Stack Trace" ) != std::string::npos ) {
+		inTrace = false;
+		std::string text = "lucid: the stack trace, named:\n";
+		for ( const uint32_t a : trace ) {
+			char hex[16];
+			std::snprintf( hex, sizeof( hex ), "%08x", a );
+			const std::string name = nameOf( functions, a );
+			text += std::string( "lucid:    " ) + hex + " " + ( name.empty() ? "?" : name ) + "\n";
+		}
+		if ( !trace.empty() ) note( text );
+	} else if ( inTrace && ( at = line.find_first_not_of( ' ' ) ) != std::string::npos && std::isxdigit( (unsigned char) line[at] ) )
+		trace.push_back( (uint32_t) std::strtoul( line.c_str() + at, nullptr, 16 ) );
+}
+
+void Daemon::note( const std::string& text ) { out( (const uint8_t*) text.data(), text.size() ); }
+
+// the log's bytes to all that take it: the daemon's output, its file, log clients, a run's client, and what a late client is given
+void Daemon::out( const uint8_t* data, size_t size ) {
 	if ( options.echo ) { std::fwrite( data, 1, size, stdout ); std::fflush( stdout ); }
 	if ( logFile ) { std::fwrite( data, 1, size, logFile ); std::fflush( logFile ); }
 	for ( auto& [ id, c ] : clients ) if ( c->logStream ) os::sendAll( c->socket, data, size );
@@ -522,6 +570,7 @@ void Daemon::finishPush( bool ok, const std::string& text ) {
 	say( std::string( ok ? "pushed " : "push failed: " ) + push->name + ( text.empty() ? "" : ": " + text ) );
 	if ( push->client ) reply( push->client, ( ok ? "ok " : "error " ) + text );
 	// (a run's client: from here the program's log, then its end)
+	if ( ok ) functions = std::move( push->program.functions );
 	if ( ok && push->run && push->client ) {
 		if ( runClient ) endRun( "E another program was run" );
 		runClient = push->client;

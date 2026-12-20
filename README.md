@@ -38,7 +38,9 @@ Adapter can be another.
     lucid log | console | shot screen.png | status | ping | reboot | exit
     sh-elf-gdb program.elf -ex "target remote 127.0.0.1:7772"
 
-The commands reach the daemon at `--at host:port` (or `LUCID_AT`; 127.0.0.1:7770 by default). The console's lines are the control port +1.
+When a pushed program crashes, the daemon names the addresses in KallistiOS's report of it (its PC, PR and stack trace) from the
+program's symbols, in `lucid:` lines after them. The commands reach the daemon at `--at host:port` (or `LUCID_AT`; 127.0.0.1:7770 by
+default). The console's lines are the control port +1.
 On Linux the daemon sets an FTDI cable's latency timer to 1 ms (root may be needed); on Windows set it in the port's advanced settings.
 
 ## In a program

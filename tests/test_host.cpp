@@ -131,7 +131,8 @@ static std::string command( uint16_t port, const std::string& line, const std::v
 	return answer;
 }
 
-// an SH ELF: code at 0x8c010000, data with .bss at 0x8c020000
+// an SH ELF: code at 0x8c010000, data with .bss at 0x8c020000, and a symbol table: _main (0x8c010000, 0x100 long), and step(int)
+// (0x8c010100, 0x20) as C++ names it
 static std::vector<uint8_t> makeElf( std::vector<uint8_t>& code, std::vector<uint8_t>& data ) {
 	code.resize( 3000 );
 	data.resize( 100 );
@@ -139,11 +140,20 @@ static std::vector<uint8_t> makeElf( std::vector<uint8_t>& code, std::vector<uin
 	for ( size_t i = 0; i < data.size(); ++i ) data[i] = (uint8_t) ( 200 + i );
 	Writer w;
 	w.u8( 0x7F ).text( "ELF" ).u8( 1 ).u8( 1 ).u8( 1 ).u8( 0 ).raw( "\0\0\0\0\0\0\0\0", 8 );
-	w.u16( 2 ).u16( 42 ).u32( 1 ).u32( 0x8c010000 ).u32( 52 ).u32( 0 ).u32( 0 ).u16( 52 ).u16( 32 ).u16( 2 ).u16( 40 ).u16( 0 ).u16( 0 );
+	w.u16( 2 ).u16( 42 ).u32( 1 ).u32( 0x8c010000 ).u32( 52 ).u32( 3284 ).u32( 0 ).u16( 52 ).u16( 32 ).u16( 2 ).u16( 40 ).u16( 3 ).u16( 0 );
 	const uint32_t at = 52 + 64;
 	w.u32( 1 ).u32( at ).u32( 0x8c010000 ).u32( 0x8c010000 ).u32( 3000 ).u32( 3000 ).u32( 5 ).u32( 4 );
 	w.u32( 1 ).u32( at + 3000 ).u32( 0x8c020000 ).u32( 0x8c020000 ).u32( 100 ).u32( 400 ).u32( 6 ).u32( 4 );
 	w.raw( code.data(), code.size() ).raw( data.data(), data.size() );
+	// (3216: the symbols; 3264: their names; 3284: the sections, none, the symbols, the names)
+	w.raw( std::vector<uint8_t>( 16, 0 ).data(), 16 );
+	w.u32( 1 ).u32( 0x8c010000 ).u32( 0x100 ).u8( 0x12 ).u8( 0 ).u16( 1 );
+	w.u32( 7 ).u32( 0x8c010100 ).u32( 0x20 ).u8( 0x12 ).u8( 0 ).u16( 1 );
+	w.raw( "\0_main\0__Z4stepi\0", 17 );
+	w.raw( "\0\0\0", 3 );
+	w.raw( std::vector<uint8_t>( 40, 0 ).data(), 40 );
+	w.u32( 0 ).u32( 2 ).u32( 0 ).u32( 0 ).u32( 3216 ).u32( 48 ).u32( 2 ).u32( 1 ).u32( 4 ).u32( 16 );
+	w.u32( 0 ).u32( 3 ).u32( 0 ).u32( 0 ).u32( 3264 ).u32( 17 ).u32( 0 ).u32( 0 ).u32( 1 ).u32( 0 );
 	return w.bytes;
 }
 
@@ -396,6 +406,15 @@ int main() {
 	CHECK( loaded );
 	CHECK( answer == "ok loaded" );
 
+	// a crash, as KallistiOS says it: what has the pushed program's functions is named after it
+	{
+		const std::string crash = "Unhandled exception: PC 8c010104, code 1, evt 0160\n SR 40000000 PR 8c010010\n"
+		                          "-------- Stack Trace (innermost first) ---------\n   8c010008\n   8c0200f0\n"
+		                          "-------------- End Stack Trace -----------------\n";
+		f.send( LUCID_CHANNEL_LOG, std::vector<uint8_t>( crash.begin(), crash.end() ) );
+		f.until( [] { return false; }, 300 );
+	}
+
 	// a push while a program runs: it is asked to go back to the stub, which takes it
 	f.start( LUCID_ROLE_PROGRAM );
 	CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
@@ -520,7 +539,13 @@ int main() {
 	running.join();
 	std::ifstream logged( logPath );
 	const std::string text( ( std::istreambuf_iterator<char>( logged ) ), std::istreambuf_iterator<char>() );
-	CHECK( text == "log\nstdout\nmore\nhello\n" );
+	CHECK( text == "log\nstdout\nmore\n"
+	               "Unhandled exception: PC 8c010104, code 1, evt 0160\nlucid: PC 8c010104 step(int)+0x4\n"
+	               " SR 40000000 PR 8c010010\nlucid: PR 8c010010 main+0x10\n"
+	               "-------- Stack Trace (innermost first) ---------\n   8c010008\n   8c0200f0\n"
+	               "-------------- End Stack Trace -----------------\n"
+	               "lucid: the stack trace, named:\nlucid:    8c010008 main+0x8\nlucid:    8c0200f0 ?\n"
+	               "hello\n" );
 	fs::remove_all( root );
 	fs::remove( logPath );
 	std::printf( failures ? "%d FAILED\n" : "all passed\n", failures.load() );

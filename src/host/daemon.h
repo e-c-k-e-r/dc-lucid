@@ -128,6 +128,14 @@ private:
 	void sessionStarted( const lucid_hello& peer );
 	FILE* logFile = nullptr;
 	std::string recent; // (the log's last lines, for a client that comes after them)
+	// (the last program pushed: its functions, to name the addresses of a crash in the log; the log's line so far, and a stack trace's)
+	std::vector<Symbol> functions;
+	std::string logLine;
+	bool inTrace = false;
+	std::vector<uint32_t> trace;
+	void out( const uint8_t* data, size_t size );
+	void note( const std::string& text );
+	void nameLine( const std::string& line );
 };
 
 } // namespace lucid
