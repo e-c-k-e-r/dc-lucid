@@ -93,9 +93,12 @@ private:
 	std::map<uint8_t, std::vector<uint8_t>> incoming;
 
 	// what is waited for
-	struct Push { int client = 0; Program program; std::string name; bool uploading = false; uint32_t deadline = 0; };
+	struct Push { int client = 0; Program program; std::string name; bool uploading = false, run = false; uint32_t deadline = 0; };
 	std::unique_ptr<Push> push;
 	int shotClient = 0, pingClient = 0;
+	// (a run's client: given the log, framed, and how the program ended; by when the stub, back, should have said that it did)
+	int runClient = 0;
+	uint32_t runEndBy = 0;
 	bool programRunning = false; // (under the stub: a program that is not lucid's, which only a reboot stops)
 	uint32_t pingSent = 0, shotDeadline = 0;
 	uint32_t rebootSent = 0; // (a reboot asked for, when; 0 none: once it has gone out, the session is over)
@@ -109,6 +112,7 @@ private:
 	void startLink( uint32_t now );
 	void reboot( uint32_t now );
 	void finishPush( bool ok, const std::string& text );
+	void endRun( const std::string& line );
 	void reply( int client, const std::string& text, const std::vector<uint8_t>* data = nullptr );
 	void dropClient( int id );
 	void log( const uint8_t* data, size_t size );

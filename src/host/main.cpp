@@ -2,6 +2,7 @@
 #include "daemon.h"
 #include "platform.h"
 
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,9 @@ using namespace lucid;
 static const char* USAGE =
 	"lucid serve <serial device | pty | tcp:host:port> [--baud N] [--root DIR] [--listen HOST] [--ports CONTROL,CONSOLE,GDB] [--log FILE] [--quiet]\n"
 	"lucid [--at HOST:PORT] push PROGRAM.elf     upload a program and run it (a running one is asked to go back to the stub first)\n"
+	"lucid [--at HOST:PORT] run PROGRAM.elf [--timeout S]\n"
+	"                                            push it, its log until it ends, and its exit code as lucid's (124: timed out; 125: lucid\n"
+	"                                            could not say how it ended)\n"
 	"lucid [--at HOST:PORT] status | ping | reboot | exit\n"
 	"lucid [--at HOST:PORT] shot OUT.png         the program's screen\n"
 	"lucid [--at HOST:PORT] log                  its log: the last 16 KB of it, then as it comes\n"
@@ -99,6 +103,30 @@ static int pipeThrough( os::socket_t s ) {
 	return copyOut( s );
 }
 
+// a run: its push's answer, then the program's log (L<bytes>, then them) until how it ended (X <code>, or E <why>)
+static int runOut( os::socket_t s, const std::string& answer, int timeout ) {
+	if ( answer.rfind( "ok", 0 ) != 0 ) { std::fprintf( stderr, "lucid: %s\n", answer.c_str() ); return 125; }
+	if ( timeout > 0 )
+		std::thread( [timeout] {
+			std::this_thread::sleep_for( std::chrono::seconds( timeout ) );
+			std::fputs( "lucid: timed out\n", stderr );
+			std::fflush( stdout );
+			std::_Exit( 124 );
+		} ).detach();
+	std::string line;
+	std::vector<uint8_t> bytes;
+	while ( readLine( s, line ) ) {
+		if ( line[0] == 'L' && readBytes( s, bytes, std::strtoul( line.c_str() + 1, nullptr, 10 ) ) ) {
+			std::fwrite( bytes.data(), 1, bytes.size(), stdout );
+			std::fflush( stdout );
+		} else if ( line[0] == 'X' ) return std::atoi( line.c_str() + 2 );
+		else if ( line[0] == 'E' ) { std::fprintf( stderr, "lucid: %s\n", line.c_str() + 2 ); return 125; }
+		else break;
+	}
+	std::fputs( "lucid: the daemon went away\n", stderr );
+	return 125;
+}
+
 static int ask( const std::string& at, int argc, char** argv ) {
 	std::string host, error;
 	uint16_t port;
@@ -111,7 +139,7 @@ static int ask( const std::string& at, int argc, char** argv ) {
 
 	std::string request = command;
 	std::vector<uint8_t> payload;
-	if ( command == "push" ) {
+	if ( command == "push" || command == "run" ) {
 		if ( argc < 2 ) { std::fputs( USAGE, stderr ); return 2; }
 		std::ifstream f( argv[1], std::ios::binary );
 		if ( !f ) { std::fprintf( stderr, "lucid: cannot read %s\n", argv[1] ); return 1; }
@@ -119,7 +147,7 @@ static int ask( const std::string& at, int argc, char** argv ) {
 		std::string name = argv[1];
 		const size_t slash = name.find_last_of( "/\\" );
 		if ( slash != std::string::npos ) name = name.substr( slash + 1 );
-		request = "push " + name + " " + std::to_string( payload.size() );
+		request = command + " " + name + " " + std::to_string( payload.size() );
 	} else if ( command == "shot" && argc < 2 ) {
 		std::fputs( USAGE, stderr );
 		return 2;
@@ -132,6 +160,7 @@ static int ask( const std::string& at, int argc, char** argv ) {
 	std::string line;
 	if ( !readLine( s, line ) ) { std::fputs( "lucid: no answer\n", stderr ); return 1; }
 	if ( command == "log" && line == "ok" ) return copyOut( s ); // (stdin not read: closed, it would end the log)
+	if ( command == "run" ) return runOut( s, line, argc > 3 && std::strcmp( argv[2], "--timeout" ) == 0 ? std::atoi( argv[3] ) : 0 );
 	if ( command == "shot" && line.rfind( "ok ", 0 ) == 0 ) {
 		std::vector<uint8_t> png;
 		if ( !readBytes( s, png, std::strtoul( line.c_str() + 3, nullptr, 10 ) ) ) { std::fputs( "lucid: the shot was cut short\n", stderr ); return 1; }

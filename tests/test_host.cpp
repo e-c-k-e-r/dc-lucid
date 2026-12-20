@@ -1,6 +1,6 @@
 // the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
-// a push to the stub and through a running program (packed, when the stub can unpack), console lines, GDB's bytes, a shot, a reboot, the
-// control port's answers. And the console's unpacking against the PC's packing
+// a push to the stub and through a running program (packed, when the stub can unpack), a run, console lines, GDB's bytes, a shot, a
+// reboot, the control port's answers. And the console's unpacking against the PC's packing
 #include "../src/host/bytes.h"
 #include "../src/host/daemon.h"
 #include "../src/host/pack.h"
@@ -469,6 +469,40 @@ int main() {
 		os::closeSocket( gdb );
 	}
 
+	// a run: the push's answer, then the program's log (framed), then how it ended, said by the stub it went back to
+	{
+		f.start( LUCID_ROLE_STUB );
+		CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+		f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=stub" ) != std::string::npos; } );
+		std::string error;
+		const auto s = os::connectTcp( "127.0.0.1", daemon.boundControl, error );
+		timeval t{ 10, 0 };
+		setsockopt( (int) s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof( t ) );
+		const std::string head = "run test.elf " + std::to_string( elf.size() ) + "\n";
+		os::sendAll( s, head.data(), head.size() );
+		os::sendAll( s, elf.data(), elf.size() );
+		stop = false;
+		loaded = false;
+		stub = std::thread( [&] {
+			loaded = takeUpload( f, code, data );
+			f.send( LUCID_CHANNEL_LOG, std::vector<uint8_t>( { 'h', 'e', 'l', 'l', 'o', '\n' } ) );
+			f.start( LUCID_ROLE_STUB );
+			f.until( [&] { return lucid_link_ready( &f.link ); } );
+			Writer exited;
+			exited.u8( LUCID_CONTROL_EXITED ).i32( 9 );
+			f.send( LUCID_CHANNEL_CONTROL, exited.bytes );
+			f.until( [&] { return stop.load(); }, 3000 );
+		} );
+		std::string got;
+		char c;
+		while ( os::receive( s, &c, 1 ) == 1 ) got += c; // (until the daemon lets it go)
+		stop = true;
+		stub.join();
+		os::closeSocket( s );
+		CHECK( loaded );
+		CHECK( got == "ok loaded\nL6\nhello\nX 9\n" );
+	}
+
 	// a reboot: once it has gone out, the session is over (a rebooting console says nothing), until the console says HELLO again
 	f.start( LUCID_ROLE_STUB );
 	CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
@@ -486,7 +520,7 @@ int main() {
 	running.join();
 	std::ifstream logged( logPath );
 	const std::string text( ( std::istreambuf_iterator<char>( logged ) ), std::istreambuf_iterator<char>() );
-	CHECK( text == "log\nstdout\nmore\n" );
+	CHECK( text == "log\nstdout\nmore\nhello\n" );
 	fs::remove_all( root );
 	fs::remove( logPath );
 	std::printf( failures ? "%d FAILED\n" : "all passed\n", failures.load() );

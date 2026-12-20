@@ -34,6 +34,7 @@ Adapter can be another.
 
     lucid serve /dev/ttyUSB0 --baud 781250 --root ~/dc/files    # COM5 on Windows; --listen 0.0.0.0 to be driven from another PC
     lucid push program.elf                                      # a running program is asked to exit first (or the console rebooted)
+    lucid run program.elf --timeout 60                          # pushed, its log until it ends, its exit code as lucid's (for scripts)
     lucid log | console | shot screen.png | status | ping | reboot | exit
     sh-elf-gdb program.elf -ex "target remote 127.0.0.1:7772"
 
