@@ -27,7 +27,7 @@ Adapter can be another.
     $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # the disc (data/ is its /cd)
 
 `cmake --install build_dc` puts liblucid in KallistiOS's addons. The test programs: `lucid-hello` (knows nothing of lucid),
-`lucid-program` (uses liblucid), `lucid-gdb` (waits in GDB's stub).
+`lucid-program` (uses liblucid), `lucid-gdb` (waits in GDB's stub), `lucid-maple` (what is on the controller ports, and what comes from it).
 
 ## Use
 
