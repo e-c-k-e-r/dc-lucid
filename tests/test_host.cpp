@@ -1,6 +1,6 @@
 // the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
-// a push to the stub and through a running program (packed, when the stub can unpack), console lines, GDB's bytes, a shot, the control
-// port's answers. And the console's unpacking against the PC's packing
+// a push to the stub and through a running program (packed, when the stub can unpack), console lines, GDB's bytes, a shot, a reboot, the
+// control port's answers. And the console's unpacking against the PC's packing
 #include "../src/host/bytes.h"
 #include "../src/host/daemon.h"
 #include "../src/host/pack.h"
@@ -461,6 +461,19 @@ int main() {
 		os::closeSocket( console );
 		os::closeSocket( gdb );
 	}
+
+	// a reboot: once it has gone out, the session is over (a rebooting console says nothing), until the console says HELLO again
+	f.start( LUCID_ROLE_STUB );
+	CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+	f.until( [&] { return command( daemon.boundControl, "status" ).find( "role=stub" ) != std::string::npos; } );
+	f.control.clear();
+	CHECK( command( daemon.boundControl, "reboot" ) == "ok" );
+	CHECK( f.until( [&] { return std::find( f.control.begin(), f.control.end(), LUCID_CONTROL_REBOOT ) != f.control.end(); } ) );
+	usleep( 800000 );
+	CHECK( command( daemon.boundControl, "status" ).find( "connected=0" ) != std::string::npos );
+	f.start( LUCID_ROLE_STUB );
+	CHECK( f.until( [&] { return lucid_link_ready( &f.link ); } ) );
+	CHECK( f.until( [&] { return command( daemon.boundControl, "status" ).find( "connected=1" ) != std::string::npos; } ) );
 
 	daemon.stop();
 	running.join();

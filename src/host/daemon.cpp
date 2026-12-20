@@ -61,14 +61,7 @@ bool Daemon::start( std::string& error ) {
 		transport = openTransport( options.transport, options.baud, error );
 		if ( !transport ) return false;
 	}
-	// (a session id another each start: the console tells a restart from a HELLO sent twice by it)
-	session = (uint32_t) std::random_device{}() ^ os::millis();
-	lucid_callbacks callbacks{ this, onWrite, onReceive, onSession };
-	lucid_hello self{};
-	self.role = LUCID_ROLE_HOST;
-	self.session = session;
-	std::snprintf( self.name, sizeof( self.name ), "lucid" );
-	lucid_link_init( &link, &callbacks, &self, options.rto, os::millis() );
+	startLink( os::millis() );
 	running = true;
 	transportThread = std::thread( [this] { readTransport(); } );
 	for ( int i = 0; i < 3; ++i ) {
@@ -171,6 +164,26 @@ int Daemon::onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t
 }
 
 void Daemon::onSession( void* user, const lucid_hello* peer ) { ( (Daemon*) user )->sessionStarted( *peer ); }
+
+// the link from nothing: no session until the console says HELLO
+void Daemon::startLink( uint32_t now ) {
+	// (a session id another each start: the console tells a restart from a HELLO sent twice by it)
+	session = (uint32_t) std::random_device{}() ^ now;
+	lucid_callbacks callbacks{ this, onWrite, onReceive, onSession };
+	lucid_hello self{};
+	self.role = LUCID_ROLE_HOST;
+	self.session = session;
+	std::snprintf( self.name, sizeof( self.name ), "lucid" );
+	lucid_link_init( &link, &callbacks, &self, options.rto, now );
+}
+
+// (the console reboots as soon as it has it, unanswered: once it has gone out, the session is over, rather than sent again until the
+// console says HELLO)
+void Daemon::reboot( uint32_t now ) {
+	queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_REBOOT } );
+	rebootSent = now ? now : 1;
+	say( "rebooting the console" );
+}
 
 void Daemon::sessionStarted( const lucid_hello& peer ) {
 	say( std::string( "the console's " ) + roleName( peer.role ) + " (" + peer.name + ") is here" );
@@ -442,7 +455,7 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		push = std::move( p );
 		// (the stub takes it; a lucid program is asked to go back to it first, any other is rebooted out of)
 		if ( ready && link.peer.role == LUCID_ROLE_STUB && !programRunning ) startUpload( now );
-		else if ( ready && link.peer.role == LUCID_ROLE_STUB ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_REBOOT } );
+		else if ( ready && link.peer.role == LUCID_ROLE_STUB ) reboot( now );
 		else if ( ready && link.peer.role == LUCID_ROLE_PROGRAM ) queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_EXIT } );
 		return;
 	}
@@ -453,7 +466,9 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 		reply( c.id, s );
 	} else if ( command == "reboot" || command == "exit" ) {
 		if ( !ready ) { reply( c.id, "error no console" ); return; }
-		queue( LUCID_CHANNEL_CONTROL, { (uint8_t) ( command == "reboot" ? LUCID_CONTROL_REBOOT : LUCID_CONTROL_EXIT ) } );
+		// (a program not lucid's, asked to exit: the stub reboots out of it)
+		if ( command == "reboot" || ( link.peer.role == LUCID_ROLE_STUB && programRunning ) ) reboot( now );
+		else queue( LUCID_CHANNEL_CONTROL, { LUCID_CONTROL_EXIT } );
 		reply( c.id, "ok" );
 	} else if ( command == "ping" ) {
 		if ( !ready ) { reply( c.id, "error no console" ); return; }
@@ -500,6 +515,15 @@ void Daemon::checkDeadlines( uint32_t now ) {
 	if ( push && passed( push->deadline ) ) finishPush( false, push->uploading ? "the upload was not answered" : "no stub to take it (reboot the console, or exit the program)" );
 	if ( shotClient && passed( shotDeadline ) ) { reply( shotClient, "error no shot came" ); shotClient = 0; }
 	if ( pingClient && passed( pingSent + 5000 ) ) { reply( pingClient, "error no answer" ); pingClient = 0; }
+	// (a reboot gone out, and a moment for it to be sent again if it was lost)
+	if ( rebootSent && outgoing.empty() && passed( rebootSent + 500 ) ) {
+		rebootSent = 0;
+		incoming.clear();
+		files.closeAll();
+		pendingFile.clear();
+		programRunning = false;
+		startLink( now );
+	}
 }
 
 } // namespace lucid

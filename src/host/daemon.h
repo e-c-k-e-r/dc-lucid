@@ -98,6 +98,7 @@ private:
 	int shotClient = 0, pingClient = 0;
 	bool programRunning = false; // (under the stub: a program that is not lucid's, which only a reboot stops)
 	uint32_t pingSent = 0, shotDeadline = 0;
+	uint32_t rebootSent = 0; // (a reboot asked for, when; 0 none: once it has gone out, the session is over)
 	std::vector<uint8_t> pendingFile; // (a read of the console's input, waiting for it)
 	std::vector<uint8_t> typed;
 
@@ -105,6 +106,8 @@ private:
 	void onControlLine( Client& client, const std::string& line, uint32_t now );
 	void onControlCommand( Client& client, const std::string& command, std::vector<uint8_t> payload, uint32_t now );
 	void startUpload( uint32_t now );
+	void startLink( uint32_t now );
+	void reboot( uint32_t now );
 	void finishPush( bool ok, const std::string& text );
 	void reply( int client, const std::string& text, const std::vector<uint8_t>* data = nullptr );
 	void dropClient( int id );
