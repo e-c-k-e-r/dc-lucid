@@ -131,9 +131,8 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 			if ( size == 0 ) { ++gdbGone; break; }
 			if ( ringFree( &gdbIn ) < size ) return 1;
 			for ( size_t i = 0; i < size; ++i ) ringPush( &gdbIn, data[i] );
-			// (a packet or 0x03 while the program runs: GDB wants it stopped, by the link thread once its turn is over, if GDB's stub is there;
-			// a lone ack is not one)
-			if ( !polled && gdbSeen && ( memchr( data, '$', size ) || memchr( data, 0x03, size ) ) ) breakAsked = 1;
+			// (a packet or 0x03 while the program runs: GDB wants it stopped, by the link thread once its turn is over; a lone ack is not one)
+			if ( !polled && ( memchr( data, '$', size ) || memchr( data, 0x03, size ) ) ) breakAsked = 1;
 			break;
 		case LUCID_CHANNEL_FILE: {
 			if ( file.state != 2 ) break;
@@ -284,7 +283,12 @@ static void* linkThread( void* p ) {
 	while ( running ) {
 		lastNow = (uint32_t) timer_ms_gettime64();
 		service( lastNow );
-		if ( breakAsked ) { breakAsked = 0; gdb_breakpoint(); }
+		// (GDB's stub, installed by the first: from then on a crash waits for GDB, as it does after the program's own gdb_init)
+		if ( breakAsked ) {
+			breakAsked = 0;
+			if ( gdbSeen ) gdb_breakpoint();
+			else gdb_init();
+		}
 		// (asked to stop with no handler: ended from here)
 		if ( exitAsked && !exitHandler ) exit( 0 );
 		thd_sleep( 1 );

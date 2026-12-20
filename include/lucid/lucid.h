@@ -1,6 +1,7 @@
 // lucid in a KallistiOS program run by lucid's stub: the serial port with its interrupts, a thread for the link, and dcload's transport, so
 // KallistiOS's /pc, console output and GDB stub go over it without blocking the program. Its console's lines, a screenshot of what is
-// displayed, and the PC's requests to stop (to take another program) or reboot, all while it runs
+// displayed, and the PC's requests to stop (to take another program) or reboot, all while it runs. GDB can attach to it running: its
+// stub is installed then if the program has not (and from then on a crash waits for GDB)
 #pragma once
 
 #include <stddef.h>
