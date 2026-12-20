@@ -1,5 +1,6 @@
 #include "program.h"
 #include "bytes.h"
+#include "pack.h"
 
 #include <lucid/core.h>
 #include <algorithm>
@@ -53,7 +54,7 @@ bool readElf( const std::vector<uint8_t>& file, Program& program, std::string& e
 	return true;
 }
 
-std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t payload, const std::string& name, bool run ) {
+std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t payload, const std::string& name, bool run, uint8_t method ) {
 	std::vector<std::vector<uint8_t>> out;
 	Writer begin;
 	begin.u8( LUCID_UPLOAD_BEGIN ).u32( program.entry ).u32( (uint32_t) program.bytes ).u32( program.crc ).u32( run ? LUCID_UPLOAD_RUN : 0 );
@@ -61,7 +62,19 @@ std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t
 	out.push_back( std::move( begin.bytes ) );
 	const size_t chunk = payload - 5;
 	for ( const auto& record : program.records ) {
-		for ( size_t at = 0; at < record.bytes.size(); at += chunk ) {
+		const std::vector<uint8_t> packed = method ? pack( method, record.bytes.data(), record.bytes.size() ) : std::vector<uint8_t>();
+		if ( !packed.empty() ) {
+			Writer w;
+			w.u8( LUCID_UPLOAD_PACKED ).u8( method ).u32( record.address ).u32( (uint32_t) record.bytes.size() );
+			out.push_back( std::move( w.bytes ) );
+			for ( size_t at = 0; at < packed.size(); at += payload - 1 ) {
+				const size_t n = std::min( payload - 1, packed.size() - at );
+				Writer more;
+				more.u8( LUCID_UPLOAD_MORE ).raw( packed.data() + at, n );
+				out.push_back( std::move( more.bytes ) );
+			}
+		}
+		for ( size_t at = 0; packed.empty() && at < record.bytes.size(); at += chunk ) {
 			const size_t n = std::min( chunk, record.bytes.size() - at );
 			Writer w;
 			w.u8( LUCID_UPLOAD_DATA ).u32( record.address + (uint32_t) at ).raw( record.bytes.data() + at, n );

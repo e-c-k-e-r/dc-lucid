@@ -20,9 +20,10 @@ Adapter can be another.
 
 ## Build
 
+    git submodule update --init                                 # deps/lz4: uploads packed (without it, they go as they are)
     cmake -S . -B build && cmake --build build                  # the PC's: lucid and the tests
 
-    source $KOS_BASE/environ.sh                                 # the console's: the loader, liblucid and three test programs
+    source $KOS_BASE/environ.sh                                 # the console's: the loader, liblucid and the test programs
     cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN -DLUCID_BAUD=781250 && cmake --build build_dc
     $KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID data/   # the disc (data/ is its /cd)
 

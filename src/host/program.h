@@ -23,8 +23,9 @@ struct Program {
 // or the same through another area)
 bool readElf( const std::vector<uint8_t>& file, Program& program, std::string& error );
 
-// the upload's messages (each one frame of up to `payload` bytes, the last END), named, run when done if asked
-std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t payload, const std::string& name, bool run );
+// the upload's messages (each one frame of up to `payload` bytes, the last END), named, run when done if asked; its records packed with
+// `method` (LUCID_PACK_, 0 none) where that makes them smaller
+std::vector<std::vector<uint8_t>> uploadMessages( const Program& program, size_t payload, const std::string& name, bool run, uint8_t method = 0 );
 
 // a PNG of RGB rows
 std::vector<uint8_t> encodePng( const uint8_t* rgb, uint32_t width, uint32_t height );

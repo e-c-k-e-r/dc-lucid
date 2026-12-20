@@ -20,8 +20,8 @@ else()
 endif()
 option( LUCID_TESTS "the tests" ${LUCID_TOP_LEVEL} )
 
-# the link (framing, checksums, resends, sessions): freestanding, the same on both ends
-add_library( lucid_core STATIC src/core/framing.c src/core/link.c )
+# the link (framing, checksums, resends, sessions) and unpacking: freestanding, the same on both ends
+add_library( lucid_core STATIC src/core/framing.c src/core/link.c src/core/unpack.c )
 target_include_directories( lucid_core PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> )
 target_compile_options( lucid_core PRIVATE -Wall -Wextra -Wno-unused-parameter )
 add_library( lucid::core ALIAS lucid_core )
@@ -35,11 +35,11 @@ if ( LUCID_CONSOLE )
 	set( BARE_FLAGS -ml -m4-single -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-PIC -fno-PIE -Wall -Wextra -Wno-unused-parameter -Wno-type-limits
 		-DLUCID_MAX_WINDOW=4 -DLUCID_BAUD=${LUCID_BAUD} -D__DREAMCAST__ -D_arch_dreamcast=1 -D_arch_sub_pristine=1
 		-I${PROJECT_SOURCE_DIR}/include -isystem ${KOS_BASE}/include -isystem ${KOS_BASE}/kernel/arch/dreamcast/include )
-	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
+	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c ${PROJECT_SOURCE_DIR}/src/core/unpack.c )
 	add_custom_command( OUTPUT stub.elf stub.bin
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -T ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${STUB_SOURCES} -lgcc -o stub.elf
 		COMMAND ${SH_OBJCOPY} -O binary stub.elf stub.bin
-		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h
+		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h ${PROJECT_SOURCE_DIR}/include/lucid/unpack.h
 		COMMENT "the stub" )
 	add_custom_command( OUTPUT lucid-loader.elf
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -Wa,-I${CMAKE_CURRENT_BINARY_DIR} -T ${PROJECT_SOURCE_DIR}/src/loader/loader.ld ${PROJECT_SOURCE_DIR}/src/loader/loader.S -o lucid-loader.elf
@@ -73,8 +73,18 @@ endif()
 # the PC's tools: the daemon and its commands
 if ( NOT LUCID_CONSOLE )
 	find_package( Threads REQUIRED )
-	add_library( lucid_host STATIC src/host/platform.cpp src/host/serial.cpp src/host/files.cpp src/host/program.cpp src/host/daemon.cpp )
+	add_library( lucid_host STATIC src/host/platform.cpp src/host/serial.cpp src/host/files.cpp src/host/program.cpp src/host/pack.cpp src/host/daemon.cpp )
 	target_link_libraries( lucid_host PUBLIC lucid::core Threads::Threads )
+	# (uploads packed with LZ4: its library from deps/lz4, a submodule; without it they go as they are)
+	option( LUCID_LZ4 "uploads packed with LZ4 (deps/lz4)" ON )
+	if ( LUCID_LZ4 AND EXISTS ${PROJECT_SOURCE_DIR}/deps/lz4/lib/lz4hc.c )
+		add_library( lucid_lz4 STATIC deps/lz4/lib/lz4.c deps/lz4/lib/lz4hc.c )
+		target_include_directories( lucid_lz4 PUBLIC deps/lz4/lib )
+		target_link_libraries( lucid_host PRIVATE lucid_lz4 )
+		target_compile_definitions( lucid_host PRIVATE LUCID_HAVE_LZ4 )
+	elseif ( LUCID_LZ4 )
+		message( STATUS "lucid: deps/lz4 is not there (git submodule update --init): uploads go unpacked" )
+	endif()
 	if ( WIN32 )
 		target_link_libraries( lucid_host PUBLIC ws2_32 )
 	endif()

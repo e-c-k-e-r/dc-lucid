@@ -3,6 +3,7 @@
 // finds dcload's magic, so the program's console output, /pc and GDB come here. A program's EXIT syscall brings it back
 #include <lucid/core.h>
 #include <lucid/messages.h>
+#include <lucid/unpack.h>
 
 #include <dc/dcload.h>
 #include <dirent.h>
@@ -174,12 +175,13 @@ static struct {
 static uint8_t gdbIn[2048];
 static uint32_t gdbHead = 0, gdbTail = 0, gdbGone = 0;
 
-// an upload in progress
+// an upload in progress (bad: 1 an address outside RAM, 2 packed bytes that did not unpack), and its packed run being unpacked
 static struct {
 	int active, bad;
 	uint32_t entry, bytes, expected, crc, got, flags;
 	char name[40];
 } upload;
+static lucid_unpack unpack;
 static uint32_t runEntry = 0;
 
 // what the screen says: the link, and the last program
@@ -197,6 +199,7 @@ static void onUpload( const uint8_t* m, size_t size ) {
 	switch ( m[0] ) {
 		case LUCID_UPLOAD_BEGIN: {
 			memset( &upload, 0, sizeof( upload ) );
+			memset( &unpack, 0, sizeof( unpack ) ); // (a MORE before its PACKED: bad)
 			if ( running ) { upload.bad = 1; break; }
 			upload.active = 1;
 			program.state = PROGRAM_RECEIVING;
@@ -231,10 +234,32 @@ static void onUpload( const uint8_t* m, size_t size ) {
 				drainReceive();
 			}
 		} break;
+		case LUCID_UPLOAD_PACKED: {
+			if ( !upload.active || size < 10 ) break;
+			const uint32_t address = get32( m + 2 ), n = get32( m + 6 );
+			if ( !inRam( address, n ) ) { upload.bad = 1; break; }
+			lucid_unpack_begin( &unpack, m[1], (uint8_t*) UNCACHED( address & 0x1FFFFFFFu ), n );
+		} break;
+		case LUCID_UPLOAD_MORE: {
+			if ( !upload.active ) break;
+			// (256 bytes written at most between reads of the FIFO: a match of a few packed bytes can be 64 KB)
+			size_t at = 1;
+			do {
+				const uint32_t from = unpack.at;
+				at += lucid_unpack_input( &unpack, m + at, size - at, 256 );
+				upload.crc = lucid_crc32( upload.crc, unpack.out + from, unpack.at - from );
+				upload.got += unpack.at - from;
+				drainReceive();
+			} while ( !unpack.bad && ( at < size || lucid_unpack_owed( &unpack ) ) );
+			if ( unpack.bad && !upload.bad ) upload.bad = 2;
+		} break;
 		case LUCID_UPLOAD_END: {
 			if ( running ) { result( 2, "a program runs: reboot first" ); break; }
 			const int ok = upload.active && !upload.bad && upload.got == upload.bytes && upload.crc == upload.expected;
-			const char* text = ok ? "loaded" : upload.bad ? "an address outside the program's RAM" : "the bytes did not add up";
+			const char* text = ok                ? "loaded"
+			                   : upload.bad == 1 ? "an address outside the program's RAM"
+			                   : upload.bad == 2 ? "the packed bytes did not unpack"
+			                                     : "the bytes did not add up";
 			result( ok ? 0 : 1, text );
 			program.state = ok ? PROGRAM_LOADED : PROGRAM_FAILED;
 			program.failure = text;
@@ -337,6 +362,7 @@ static void startLink( void ) {
 	memset( &self, 0, sizeof( self ) );
 	self.role = LUCID_ROLE_STUB;
 	self.session = ++session;
+	self.capabilities = LUCID_UNPACKS;
 	strcpy( self.name, "lucid stub" );
 	lucid_link_init( &channelLink, &callbacks, &self, RTO, ms );
 }

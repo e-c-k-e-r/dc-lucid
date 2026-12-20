@@ -1,5 +1,6 @@
 #include "daemon.h"
 #include "bytes.h"
+#include "pack.h"
 
 #include <lucid/messages.h>
 
@@ -471,8 +472,13 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 void Daemon::startUpload( uint32_t now ) {
 	push->uploading = true;
 	push->deadline = now + 600000; // (a 3 MB program at 78 KB/s is under a minute; slower links, longer)
-	for ( auto& m : uploadMessages( push->program, lucid_link_payload( &link ), push->name, true ) ) queue( LUCID_CHANNEL_UPLOAD, std::move( m ) );
-	say( "uploading " + push->name + " (" + std::to_string( push->program.bytes ) + " bytes)" );
+	const uint8_t method = packMethod( link.peer.capabilities );
+	size_t sent = 0;
+	for ( auto& m : uploadMessages( push->program, lucid_link_payload( &link ), push->name, true, method ) ) {
+		sent += m.size();
+		queue( LUCID_CHANNEL_UPLOAD, std::move( m ) );
+	}
+	say( "uploading " + push->name + " (" + std::to_string( push->program.bytes ) + " bytes" + ( method ? ", " + std::to_string( sent ) + " packed" : "" ) + ")" );
 }
 
 void Daemon::finishPush( bool ok, const std::string& text ) {

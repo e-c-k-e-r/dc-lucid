@@ -1,11 +1,14 @@
 // the PC's daemon against a fake console over a pty pair: the console's dcload syscalls (files under the root, never past it; its output),
-// a push to the stub and through a running program, console lines, GDB's bytes, a shot, the control port's answers
+// a push to the stub and through a running program (packed, when the stub can unpack), console lines, GDB's bytes, a shot, the control
+// port's answers. And the console's unpacking against the PC's packing
 #include "../src/host/bytes.h"
 #include "../src/host/daemon.h"
+#include "../src/host/pack.h"
 #include "../src/host/platform.h"
 
 #include <lucid/core.h>
 #include <lucid/messages.h>
+#include <lucid/unpack.h>
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +34,7 @@ struct FakeConsole {
 	lucid_link link;
 	uint8_t role = LUCID_ROLE_STUB;
 	uint32_t session = 0x5000;
+	uint32_t capabilities = 0;
 	std::map<uint8_t, std::vector<uint8_t>> partial;
 	std::vector<std::vector<uint8_t>> files;    // (replies on the file channel)
 	std::vector<std::vector<uint8_t>> uploads;  // (upload messages)
@@ -60,6 +64,7 @@ struct FakeConsole {
 		lucid_hello self{};
 		self.role = role;
 		self.session = session;
+		self.capabilities = capabilities;
 		std::snprintf( self.name, sizeof( self.name ), role == LUCID_ROLE_STUB ? "fake stub" : "fake program" );
 		lucid_link_init( &link, &c, &self, 50, os::millis() );
 	}
@@ -142,11 +147,15 @@ static std::vector<uint8_t> makeElf( std::vector<uint8_t>& code, std::vector<uin
 	return w.bytes;
 }
 
-// the stub's side of an upload: what it was given, checked
-static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const std::vector<uint8_t>& data ) {
+// the stub's side of an upload: what it was given, checked (and how many runs came packed)
+static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const std::vector<uint8_t>& data, int* packed = nullptr ) {
 	if ( !f.until( [&] { return !f.uploads.empty() && f.uploads.back()[0] == LUCID_UPLOAD_END; }, 10000 ) ) return false;
 	std::map<uint32_t, uint8_t> memory;
-	uint32_t entry = 0, crc = 0, expected = 0, zeroAt = 0, zeroSize = 0;
+	uint32_t entry = 0, crc = 0, expected = 0, zeroAt = 0, zeroSize = 0, runAt = 0;
+	lucid_unpack unpack{};
+	std::vector<uint8_t> run;
+	bool bad = false;
+	if ( packed ) *packed = 0;
 	for ( auto& m : f.uploads ) {
 		Reader r( m );
 		switch ( r.u8() ) {
@@ -157,9 +166,27 @@ static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const 
 				for ( size_t i = 0; i < r.left(); ++i ) memory[address + (uint32_t) i] = r.here()[i];
 			} break;
 			case LUCID_UPLOAD_ZERO: zeroAt = r.u32(); zeroSize = r.u32(); break;
+			case LUCID_UPLOAD_PACKED: {
+				const uint8_t method = r.u8();
+				runAt = r.u32();
+				run.assign( r.u32(), 0 );
+				lucid_unpack_begin( &unpack, method, run.data(), (uint32_t) run.size() );
+				if ( packed ) ++*packed;
+			} break;
+			case LUCID_UPLOAD_MORE: {
+				// (as the stub: a bounded amount at a time)
+				size_t at = 0;
+				do {
+					const uint32_t from = unpack.at;
+					at += lucid_unpack_input( &unpack, r.here() + at, r.left() - at, 256 );
+					crc = lucid_crc32( crc, run.data() + from, unpack.at - from );
+					for ( uint32_t i = from; i < unpack.at; ++i ) memory[runAt + i] = run[i];
+				} while ( !unpack.bad && ( at < r.left() || lucid_unpack_owed( &unpack ) ) );
+				bad = bad || unpack.bad;
+			} break;
 		}
 	}
-	bool ok = entry == 0x8c010000 && crc == expected && zeroAt == 0x8c020000 + 100 && zeroSize == 300;
+	bool ok = !bad && entry == 0x8c010000 && crc == expected && zeroAt == 0x8c020000 + 100 && zeroSize == 300;
 	for ( size_t i = 0; i < code.size(); ++i ) ok = ok && memory[0x8c010000 + (uint32_t) i] == code[i];
 	for ( size_t i = 0; i < data.size(); ++i ) ok = ok && memory[0x8c020000 + (uint32_t) i] == data[i];
 	Writer result;
@@ -169,8 +196,73 @@ static bool takeUpload( FakeConsole& f, const std::vector<uint8_t>& code, const 
 	return ok;
 }
 
+// the console's unpacking against the PC's packing: runs of several kinds, their packed bytes in pieces of every size, a bounded amount
+// written at a time; then bytes that are not a packed run (garbage, or a packed one damaged), which must never write outside the run
+static void testUnpack() {
+	if ( !( packMethods() & ( 1u << LUCID_PACK_LZ4 ) ) ) { std::printf( "(no LZ4 in this build: unpacking untested)\n" ); return; }
+	uint32_t seed = 1;
+	const auto next = [&] { seed = seed * 1103515245u + 12345u; return seed >> 16; };
+	std::vector<std::vector<uint8_t>> runs( 4 );
+	runs[0].assign( 70000, 0 ); // (matches longer than 64 KB, of one byte back)
+	const char* text = "lucid drives a running Dreamcast from a PC over the coder cable. ";
+	for ( size_t i = 0; i < 50000; ++i ) runs[1].push_back( (uint8_t) text[( i + i / 997 ) % std::strlen( text )] );
+	for ( size_t i = 0; i < 100000; ++i ) runs[2].push_back( (uint8_t) ( next() % 9 == 0 ? next() : ( i * 13 ) / 7 ) );
+	for ( size_t i = 0; i < 60000; ++i ) runs[3].push_back( (uint8_t) ( ( i / 300 ) % 2 ? next() : i % 251 ) );
+	std::vector<std::vector<uint8_t>> packs;
+	for ( auto& run : runs ) {
+		packs.push_back( pack( LUCID_PACK_LZ4, run.data(), run.size() ) );
+		CHECK( !packs.back().empty() && packs.back().size() < run.size() );
+		for ( int trial = 0; trial < 6 && !packs.back().empty(); ++trial ) {
+			std::vector<uint8_t> out( run.size() + 64, 0xA5 );
+			lucid_unpack u;
+			lucid_unpack_begin( &u, LUCID_PACK_LZ4, out.data() + 32, (uint32_t) run.size() );
+			const auto& p = packs.back();
+			size_t at = 0;
+			int turns = 0;
+			while ( !u.bad && ( at < p.size() || lucid_unpack_owed( &u ) ) && ++turns < 10000000 ) {
+				const size_t piece = std::min( p.size() - at, (size_t) ( trial == 0 ? 1 : 1 + next() % 2000 ) );
+				at += lucid_unpack_input( &u, p.data() + at, piece, trial == 1 ? 1 : 1 + next() % 512 );
+			}
+			CHECK( lucid_unpack_done( &u ) );
+			CHECK( std::memcmp( out.data() + 32, run.data(), run.size() ) == 0 );
+			CHECK( std::all_of( out.begin(), out.begin() + 32, []( uint8_t b ) { return b == 0xA5; } ) );
+			CHECK( std::all_of( out.end() - 32, out.end(), []( uint8_t b ) { return b == 0xA5; } ) );
+			// (and a byte past the end: bad)
+			const uint8_t extra = 0;
+			lucid_unpack_input( &u, &extra, 1, 256 );
+			CHECK( u.bad );
+		}
+	}
+	for ( int trial = 0; trial < 3000; ++trial ) {
+		std::vector<uint8_t> in;
+		if ( trial % 2 ) {
+			in = packs[trial % packs.size()];
+			for ( int k = 0; k < 1 + trial % 5; ++k ) in[next() % in.size()] = (uint8_t) next();
+		} else
+			for ( uint32_t k = 0, n = 1 + next() % 400; k < n; ++k ) in.push_back( (uint8_t) next() );
+		const uint32_t size = 1 + next() % 5000;
+		std::vector<uint8_t> out( size + 64, 0xA5 );
+		lucid_unpack u;
+		lucid_unpack_begin( &u, LUCID_PACK_LZ4, out.data() + 32, size );
+		size_t at = 0;
+		int turns = 0;
+		while ( !u.bad && ( at < in.size() || lucid_unpack_owed( &u ) ) && ++turns < 1000000 ) at += lucid_unpack_input( &u, in.data() + at, in.size() - at, 1 + next() % 300 );
+		CHECK( turns < 1000000 );
+		CHECK( std::all_of( out.begin(), out.begin() + 32, []( uint8_t b ) { return b == 0xA5; } ) );
+		CHECK( std::all_of( out.end() - 32, out.end(), []( uint8_t b ) { return b == 0xA5; } ) );
+	}
+	// (an unknown method, and a run never begun: bad, nothing taken)
+	lucid_unpack u{};
+	const uint8_t b = 0x10;
+	CHECK( lucid_unpack_input( &u, &b, 1, 256 ) == 1 && u.bad );
+	uint8_t one = 0;
+	lucid_unpack_begin( &u, 99, &one, 1 );
+	CHECK( u.bad && lucid_unpack_input( &u, &b, 1, 256 ) == 0 );
+}
+
 int main() {
 	os::startup();
+	testUnpack();
 	const fs::path root = fs::temp_directory_path() / ( "lucid_test_" + std::to_string( getpid() ) );
 	fs::create_directories( root / "sub" );
 	std::ofstream( root / "hello.txt" ) << "hi there";
@@ -289,10 +381,13 @@ int main() {
 	stop = false;
 	loaded = false;
 	f.control.clear();
+	int packedRuns = -1;
 	stub = std::thread( [&] {
 		if ( !f.until( [&] { return std::find( f.control.begin(), f.control.end(), LUCID_CONTROL_EXIT ) != f.control.end(); } ) ) return;
+		f.capabilities = LUCID_UNPACKS; // (this time a stub that unpacks: the code comes packed, the data, too small to, as it is)
 		f.start( LUCID_ROLE_STUB );
-		loaded = takeUpload( f, code, data );
+		loaded = takeUpload( f, code, data, &packedRuns );
+		f.capabilities = 0;
 		f.until( [&] { return stop.load(); }, 3000 );
 	} );
 	answer = command( daemon.boundControl, "push again.elf " + std::to_string( elf.size() ), &elf );
@@ -300,6 +395,7 @@ int main() {
 	stub.join();
 	CHECK( loaded );
 	CHECK( answer == "ok loaded" );
+	CHECK( packedRuns == ( packMethods() ? 1 : 0 ) );
 
 	// a shot from a program
 	f.start( LUCID_ROLE_PROGRAM );
