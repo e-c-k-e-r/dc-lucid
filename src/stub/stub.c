@@ -389,7 +389,9 @@ int lucid_syscall( int command, void* p1, void* p2, void* p3 ) {
 	uint8_t args[16];
 	static uint8_t words[4 * LUCID_STAT_WORDS];
 	switch ( command ) {
-		case DCLOAD_ASSIGNWRKMEM: return p1 ? -1 : 0; // (serial: KallistiOS leaves the port alone; and no 64 KB of work memory wanted)
+		// (0 as serial dcload: KallistiOS leaves the port alone; its 64 KB of work memory taken and not used, as refused KallistiOS frees it,
+		// keeps the pointer, and frees it again at its end, over whatever has the memory by then)
+		case DCLOAD_ASSIGNWRKMEM: return 0;
 		case DCLOAD_GETHOSTINFO: return -1;
 		case DCLOAD_EXIT: lucid_restart( (int) p1 );
 		case DCLOAD_WRITE: {
