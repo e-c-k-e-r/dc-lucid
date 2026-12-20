@@ -10,7 +10,8 @@ Adapter can be another.
   connection), serves a directory as the console's `/pc`, and offers TCP ports for control, the program's console and GDB.
 - **The loader and stub** (`src/loader/`, `src/stub/`, no OS): the disc's boot program puts the stub where dcload lives (0x8c004000) and
   speaks dcload's interface, so any KallistiOS program gets its console output, `/pc` and GDB through it. Boot the disc once; every program
-  after comes over the cable, and returns to the stub when it exits.
+  after comes over the cable, and returns to the stub when it exits. The stub's screen says whether the PC is there and what came of the
+  last program.
 - **`liblucid`** (`include/lucid/lucid.h`, `src/console/`): optional, for a program that wants the link while it runs without blocking:
   the port on interrupts, a link thread, console lines, screenshots, and the PC's requests to stop or reboot.
 - **The link** (`include/lucid/core.h`, `src/core/`): what both ends share. CRC-checked frames, delivered once and in order on numbered

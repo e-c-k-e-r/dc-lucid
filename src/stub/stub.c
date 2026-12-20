@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "../console/scif.h"
+#include "screen.h"
 
 #ifndef LUCID_BAUD
 #define LUCID_BAUD 781250
@@ -55,24 +56,33 @@ static void onWrite( void* user, const uint8_t* bytes, size_t size ) {
 	}
 }
 
+// text put together, up to `end`: what comes after it returned
+static char* add( char* to, const char* end, const char* text ) {
+	while ( *text && to < end ) *to++ = *text++;
+	return to;
+}
+static char* addNumber( char* to, const char* end, int32_t value ) {
+	char digits[12];
+	int d = 0;
+	uint32_t v = value < 0 ? 0u - (uint32_t) value : (uint32_t) value;
+	do { digits[d++] = (char) ( '0' + v % 10 ); v /= 10; } while ( v );
+	if ( value < 0 ) digits[d++] = '-';
+	while ( d && to < end ) *to++ = digits[--d];
+	return to;
+}
+
 // what went wrong on the stub's side, said when it changes (at most each second)
 static void report( void ) {
 	static uint32_t saidErrors = 0, saidOverruns = 0, saidAt = 0;
 	if ( ( channelLink.errors == saidErrors && scif_overruns == saidOverruns ) || ms - saidAt < 1000 ) return;
 	if ( !lucid_link_ready( &channelLink ) || !lucid_link_space( &channelLink ) ) return;
 	char m[64] = { LUCID_CONTROL_INFO };
-	const char* f = "stub: bad frames ";
-	size_t n = 1;
-	while ( *f ) m[n++] = *f++;
-	const uint32_t values[2] = { channelLink.errors, scif_overruns };
-	for ( int k = 0; k < 2; ++k ) {
-		char digits[12];
-		int d = 0;
-		uint32_t v = values[k];
-		do { digits[d++] = (char) ( '0' + v % 10 ); v /= 10; } while ( v );
-		while ( d ) m[n++] = digits[--d];
-		if ( k == 0 ) { const char* g = ", overruns "; while ( *g ) m[n++] = *g++; }
-	}
+	const char* end = m + sizeof( m );
+	char* p = add( m + 1, end, "stub: bad frames " );
+	p = addNumber( p, end, (int32_t) channelLink.errors );
+	p = add( p, end, ", overruns " );
+	p = addNumber( p, end, (int32_t) scif_overruns );
+	const size_t n = (size_t) ( p - m );
 	if ( lucid_link_send( &channelLink, LUCID_CHANNEL_CONTROL, LUCID_END, m, n, ms ) == 0 ) {
 		saidErrors = channelLink.errors;
 		saidOverruns = scif_overruns;
@@ -172,6 +182,11 @@ static struct {
 } upload;
 static uint32_t runEntry = 0;
 
+// what the screen says: the link, and the last program
+enum { PROGRAM_NONE, PROGRAM_RECEIVING, PROGRAM_LOADED, PROGRAM_FAILED, PROGRAM_RUNNING, PROGRAM_EXITED };
+static struct { int state; int32_t code; const char* failure; } program;
+static struct { int ready, state, percent; } shown;
+
 static int inRam( uint32_t address, uint32_t size ) {
 	const uint32_t p = address & 0x1FFFFFFFu;
 	return p >= 0x0C010000u && p + size <= 0x0D000000u && p + size >= p;
@@ -184,6 +199,7 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			memset( &upload, 0, sizeof( upload ) );
 			if ( running ) { upload.bad = 1; break; }
 			upload.active = 1;
+			program.state = PROGRAM_RECEIVING;
 			upload.entry = get32( m + 1 );
 			upload.bytes = get32( m + 5 );
 			upload.expected = get32( m + 9 );
@@ -219,11 +235,55 @@ static void onUpload( const uint8_t* m, size_t size ) {
 		case LUCID_UPLOAD_END: {
 			if ( running ) { result( 2, "a program runs: reboot first" ); break; }
 			const int ok = upload.active && !upload.bad && upload.got == upload.bytes && upload.crc == upload.expected;
-			result( ok ? 0 : 1, ok ? "loaded" : upload.bad ? "an address outside the program's RAM" : "the bytes did not add up" );
+			const char* text = ok ? "loaded" : upload.bad ? "an address outside the program's RAM" : "the bytes did not add up";
+			result( ok ? 0 : 1, text );
+			program.state = ok ? PROGRAM_LOADED : PROGRAM_FAILED;
+			program.failure = text;
 			if ( ok && ( upload.flags & LUCID_UPLOAD_RUN ) ) runEntry = upload.entry;
 			upload.active = 0;
 		} break;
 	}
+}
+
+// the screen, when what it would say has changed (from the stub's own turns: never while a program runs)
+static void show( void ) {
+	const int ready = lucid_link_ready( &channelLink );
+	const int percent = program.state == PROGRAM_RECEIVING ? (int) ( upload.got / ( upload.bytes / 100 + 1 ) ) : 0;
+	if ( ready == shown.ready && program.state == shown.state && percent == shown.percent ) return;
+	char link[64], what[64];
+	char* p = add( link, link + 63, "serial at " );
+	p = addNumber( p, link + 63, LUCID_BAUD );
+	p = add( p, link + 63, ready ? " baud: the PC is here" : " baud: waiting for the PC" );
+	*p = 0;
+	char* const end = what + 63;
+	p = what;
+	switch ( program.state ) {
+		case PROGRAM_RECEIVING:
+			p = add( add( add( p, end, "receiving " ), end, upload.name ), end, ", " );
+			p = add( addNumber( p, end, percent ), end, "%" );
+			break;
+		case PROGRAM_LOADED: p = add( add( p, end, upload.name ), end, " loaded" ); break;
+		case PROGRAM_FAILED: p = add( add( add( p, end, upload.name ), end, ": " ), end, program.failure ); break;
+		case PROGRAM_RUNNING: p = add( add( p, end, "running " ), end, upload.name ); break;
+		case PROGRAM_EXITED:
+			p = add( add( p, end, upload.name ), end, " exited (" );
+			p = add( addNumber( p, end, program.code ), end, ")" );
+			break;
+		default: break;
+	}
+	*p = 0;
+	// (the font's ROM busy: again next turn)
+	if ( ( screen_line( 0, "lucid", 255 ) | screen_line( 2, link, 170 ) | screen_line( 3, what, 170 ) ) != 0 ) return;
+	shown.ready = ready;
+	shown.state = program.state;
+	shown.percent = percent;
+}
+
+// the screen as the display is now, cleared, and what the stub has to say on it
+static void newScreen( void ) {
+	screen_begin( drainReceive );
+	shown.ready = -1;
+	show();
 }
 
 static void reboot( void ) {
@@ -435,6 +495,8 @@ int lucid_syscall( int command, void* p1, void* p2, void* p3 ) {
 static void flush( void ) { UNTIL( !lucid_link_ready( &channelLink ) || lucid_link_idle( &channelLink ), 2000 ); }
 
 static void run( uint32_t entry ) {
+	program.state = PROGRAM_RUNNING;
+	show();
 	UNTIL( !pending.due, 2000 );
 	uint8_t at[5] = { LUCID_CONTROL_RUNNING };
 	put32( at + 1, entry );
@@ -449,6 +511,7 @@ static void run( uint32_t entry ) {
 static void loop( void ) {
 	for ( ;; ) {
 		service();
+		show();
 		if ( runEntry ) {
 			const uint32_t entry = runEntry;
 			runEntry = 0;
@@ -487,6 +550,7 @@ static void calibrate( void ) {
 void lucid_stub_main( void ) {
 	purgeCaches(); // (the caches on: the clock is counted against how fast the loop goes with them)
 	scif_init( LUCID_BAUD );
+	newScreen();
 	calibrate();
 	startLink();
 	loop();
@@ -499,6 +563,9 @@ void lucid_stub_after( int code ) {
 	scif_init( LUCID_BAUD );
 	ringHead = ringTail = 0;
 	gdbHead = gdbTail = 0;
+	program.state = PROGRAM_EXITED;
+	program.code = code;
+	newScreen();
 	startLink();
 	if ( UNTIL( lucid_link_ready( &channelLink ), 5000 ) ) control( LUCID_CONTROL_EXITED, code, NULL );
 	loop();

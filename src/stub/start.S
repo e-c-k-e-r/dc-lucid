@@ -65,6 +65,15 @@ _lucid_cache_purge:
 	rts
 	nop
 
+! the BIOS's font syscall, its function (r4 here) in r1: 0 the font's address, 1 its ROM locked (0: it was), 2 unlocked
+	.global _lucid_font
+	.align	2
+_lucid_font:
+	mov.l	font_vector, r0
+	mov.l	@r0, r0
+	jmp	@r0
+	mov	r4, r1
+
 	.align	2
 sr_value:	.long	0x400000f0	! (privileged, interrupts masked)
 stack_top:	.long	0x8c010000
@@ -76,3 +85,4 @@ oc_array:	.long	0xf4000000
 oc_lines:	.long	512
 ccr:		.long	0xff00001c
 ccr_on:		.long	0x0000090d	! (ICI | ICE | OCI | CB | OCE: KallistiOS's CCR_DEFAULT)
+font_vector:	.long	0x8c0000b4

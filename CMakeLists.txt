@@ -35,11 +35,11 @@ if ( LUCID_CONSOLE )
 	set( BARE_FLAGS -ml -m4-single -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-PIC -fno-PIE -Wall -Wextra -Wno-unused-parameter -Wno-type-limits
 		-DLUCID_MAX_WINDOW=4 -DLUCID_BAUD=${LUCID_BAUD} -D__DREAMCAST__ -D_arch_dreamcast=1 -D_arch_sub_pristine=1
 		-I${PROJECT_SOURCE_DIR}/include -isystem ${KOS_BASE}/include -isystem ${KOS_BASE}/kernel/arch/dreamcast/include )
-	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
+	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
 	add_custom_command( OUTPUT stub.elf stub.bin
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -T ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${STUB_SOURCES} -lgcc -o stub.elf
 		COMMAND ${SH_OBJCOPY} -O binary stub.elf stub.bin
-		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h
+		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h
 		COMMENT "the stub" )
 	add_custom_command( OUTPUT lucid-loader.elf
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -Wa,-I${CMAKE_CURRENT_BINARY_DIR} -T ${PROJECT_SOURCE_DIR}/src/loader/loader.ld ${PROJECT_SOURCE_DIR}/src/loader/loader.S -o lucid-loader.elf
