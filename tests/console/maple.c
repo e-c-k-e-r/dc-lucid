@@ -1,6 +1,8 @@
 // a program that shows what is on the controller ports and what comes from it: each unit's name and what it says it can do, a controller's
 // buttons, sticks and triggers, a keyboard's keys, a mouse's moves and buttons; on the screen as they are, in the log as they change. The
-// ports are looked at again each frame, so a unit that answers late or comes and goes shows. The PC's stop ends it
+// ports are looked at again each frame, so a unit that answers late or comes and goes shows. And the bus itself: KallistiOS's count of
+// vblanks (each starts its transfers) and of transfers done, and the ports it has scanned (on the screen, and in the log every 5 s). The
+// PC's stop ends it
 #include <lucid/lucid.h>
 
 #include <dc/biosfont.h>
@@ -154,13 +156,20 @@ int main( int argc, char** argv ) {
 	lucid_on_exit( onExit );
 	vid_clear( 0, 0, 0 );
 	row( 0, "lucid-maple: the controller ports" );
-	while ( !asked ) {
+	for ( int frame = 0; !asked; ++frame ) {
 		lucid_poll();
 		int r = 2;
 		for ( int p = 0; p < PORTS; ++p )
 			for ( int u = 0; u < UNITS; ++u ) r += unit( p, u, r );
 		if ( r == 2 ) row( r++, "nothing attached" );
-		while ( r < ROWS ) row( r++, "" );
+		while ( r < ROWS - 1 ) row( r++, "" );
+		if ( frame % 60 == 0 ) {
+			char bus[COLUMNS + 1];
+			snprintf( bus, sizeof( bus ), "bus: %d vblanks, %d transfers, scanned %x", maple_state.vbl_cntr, maple_state.dma_cntr,
+			          maple_state.scan_ready_mask );
+			row( ROWS - 1, bus );
+			if ( frame % 300 == 0 ) printf( "maple: %s\n", bus );
+		}
 		thd_sleep( 16 );
 	}
 	printf( "maple: stopping\n" );
