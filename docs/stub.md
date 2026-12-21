@@ -31,9 +31,10 @@ The stub draws a few lines in the BIOS's font on whatever is displayed: the baud
 
 ### Memory
 
-* 0x8c004000 to 0x8c00f000: the stub (about 2.8 KB of it free)
+* 0x8c004000 to 0x8c00f000: the stub (about 9.5 KB of it free)
 * 0x8c00f000 to 0x8c010000: its stack
-* from 0x8c010000: the program
+* from 0x8c010000: the program, whose uploaded image has to end below 0x8cffe000
+* 0x8cffe000 to 0x8d000000: the unpacker's state while an upload comes in, and the program's (its stack) once it runs
 
 ### Differences from dcload
 

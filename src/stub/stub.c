@@ -216,7 +216,12 @@ static struct {
 	uint32_t entry, bytes, expected, crc, got, flags;
 	char name[40];
 } upload;
-static lucid_unpack unpack;
+// (the unpacker's state, LZMA's probabilities most of it, is needed only while an upload comes, when no program runs: it is kept at the
+// top of main RAM, which a program has only once it starts (its stack), rather than in the stub's own place. A program is not uploaded
+// there)
+#define SCRATCH 0x0CFFE000u
+_Static_assert( sizeof( lucid_unpack ) <= 0x0D000000u - SCRATCH, "the unpacker's state is bigger than the scratch at the top of RAM" );
+static lucid_unpack* const unpack = (lucid_unpack*) CACHED( SCRATCH );
 static uint32_t runEntry = 0;
 
 // what the screen says: the link, and the last program
@@ -226,7 +231,7 @@ static struct { int ready, state, percent; } shown;
 
 static int inRam( uint32_t address, uint32_t size ) {
 	const uint32_t p = address & 0x1FFFFFFFu;
-	return p >= 0x0C010000u && p + size <= 0x0D000000u && p + size >= p;
+	return p >= 0x0C010000u && p + size <= SCRATCH && p + size >= p;
 }
 
 static void onUpload( const uint8_t* m, size_t size ) {
@@ -234,8 +239,8 @@ static void onUpload( const uint8_t* m, size_t size ) {
 	switch ( m[0] ) {
 		case LUCID_UPLOAD_BEGIN: {
 			memset( &upload, 0, sizeof( upload ) );
-			memset( &unpack, 0, sizeof( unpack ) ); // (a MORE before its PACKED: bad)
-			if ( running ) { upload.bad = 1; break; }
+			if ( running ) { upload.bad = 1; break; } // (and the unpacker's scratch is the running program's)
+			memset( unpack, 0, sizeof( *unpack ) );   // (a MORE before its PACKED: bad)
 			upload.active = 1;
 			program.state = PROGRAM_RECEIVING;
 			upload.entry = get32( m + 1 );
@@ -273,20 +278,20 @@ static void onUpload( const uint8_t* m, size_t size ) {
 			if ( !upload.active || size < 14 ) break;
 			const uint32_t address = get32( m + 2 ), n = get32( m + 6 );
 			if ( !inRam( address, n ) ) { upload.bad = 1; break; }
-			lucid_unpack_begin( &unpack, m[1], (uint8_t*) CACHED( address & 0x1FFFFFFFu ), n, get32( m + 10 ) );
+			lucid_unpack_begin( unpack, m[1], (uint8_t*) CACHED( address & 0x1FFFFFFFu ), n, get32( m + 10 ) );
 		} break;
 		case LUCID_UPLOAD_MORE: {
 			if ( !upload.active ) break;
 			// (256 bytes written at most between reads of the FIFO: a match of a few packed bytes can be 64 KB)
 			size_t at = 1;
 			do {
-				const uint32_t from = unpack.at;
-				at += lucid_unpack_input( &unpack, m + at, size - at, 256 );
-				upload.crc = lucid_crc32( upload.crc, unpack.out + from, unpack.at - from );
-				upload.got += unpack.at - from;
+				const uint32_t from = unpack->at;
+				at += lucid_unpack_input( unpack, m + at, size - at, 256 );
+				upload.crc = lucid_crc32( upload.crc, unpack->out + from, unpack->at - from );
+				upload.got += unpack->at - from;
 				drainReceive();
-			} while ( !unpack.bad && ( at < size || lucid_unpack_owed( &unpack ) ) );
-			if ( unpack.bad && !upload.bad ) upload.bad = 2;
+			} while ( !unpack->bad && ( at < size || lucid_unpack_owed( unpack ) ) );
+			if ( unpack->bad && !upload.bad ) upload.bad = 2;
 		} break;
 		case LUCID_UPLOAD_END: {
 			if ( running ) { result( 2, "a program runs: reboot first" ); break; }
