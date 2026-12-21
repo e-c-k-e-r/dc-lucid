@@ -540,6 +540,11 @@ static void putStat( dcload_stat_t* out, const uint8_t* words ) {
 int lucid_syscall( int command, void* p1, void* p2, void* p3 ) {
 	uint8_t args[16];
 	static uint8_t words[4 * LUCID_STAT_WORDS];
+	// (on the network, its adapter taken by the program's own networking: nothing reaches the PC until the program ends. Its calls answered at
+	// once, output taken and the rest failed, rather than each after a wait)
+	if ( command != DCLOAD_EXIT && command != DCLOAD_ASSIGNWRKMEM && command != DCLOAD_GETHOSTINFO && lucid_via == LUCID_VIA_NET && networked &&
+	     !net_alive() )
+		return command == DCLOAD_WRITE && ( (int) p1 == 1 || (int) p1 == 2 ) ? (int) (size_t) p3 : -1;
 	switch ( command ) {
 		// (0 as serial dcload: KallistiOS leaves the port alone; its 64 KB of work memory taken and not used, as refused KallistiOS frees it,
 		// keeps the pointer, and frees it again at its end, over whatever has the memory by then)

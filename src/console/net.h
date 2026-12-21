@@ -32,3 +32,20 @@ void net_send( const uint8_t* data, size_t size, uint32_t now );
 void net_adopt( void );
 // the console's address (0: none yet)
 uint32_t net_address( void );
+// whether this driver still has the adapter (a program's own networking may have taken it)
+int net_alive( void );
+
+// another driver carrying lucid's frames, the adapter its (a program's own networking: net_kos.c): what transmits a frame of two parts,
+// and the console's address as it has it; NULL, NULL: none again. 0, or -1 (no state to carry on: the PC isn't known)
+int net_carrier( void ( *send )( const uint8_t* a, size_t an, const uint8_t* b, size_t bn ), uint32_t ( *address )( void ) );
+// a frame the other driver received: lucid's (UDP to the console's port: its payload handed to `bytes`, its sender kept for net_adopt), 1;
+// or not, 0
+int net_frame( const uint8_t* frame, size_t size, void ( *bytes )( const uint8_t* data, size_t size ) );
+
+// (net_kos.c, in a program's lucid when the program asks for it, LUCID_KOS_NET in lucid.h) lucid's frames on KallistiOS's networking:
+// sent through its driver, and those to the console's port taken from what it receives (handed to `bytes` from its receiving thread, or
+// from net_kos_poll), the rest left to its stack. 0, or -1 (KallistiOS's networking isn't up, or no PC is known)
+int net_kos_start( void ( *bytes )( const uint8_t* data, size_t size ) );
+void net_kos_stop( void );
+// (interrupts off: its driver polled, as KallistiOS's dcload-ip does)
+void net_kos_poll( void );

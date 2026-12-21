@@ -36,8 +36,10 @@ With a Broadband Adapter (HIT-0400), the stub also speaks UDP, without interrupt
 * It answers ARP for its own address, and nothing else: no ping, no TCP.
 * A program linked with `liblucid` carries the stub's driver on while it runs (the same ring, address and PC: the header points to its
   state), and hands it back as it was.
-* A program that starts KallistiOS's own networking (`INIT_NET`) resets the adapter, so the stub and `liblucid` lose the network while that
-  program runs, and the stub starts the adapter again when it exits. Ordinary programs leave it alone.
+* A program that starts KallistiOS's own networking (`INIT_NET`) resets the adapter, and the stub starts it again when the program exits.
+  With `liblucid` and `LUCID_KOS_NET`, lucid carries on through KallistiOS's driver meanwhile. Without them, the program's dcload calls
+  are answered at once (its output dropped, the rest failed), as nothing reaches the PC until it ends. Ordinary programs leave the adapter
+  alone.
 
 ### The screen
 
@@ -47,7 +49,7 @@ exited and its code, or why it failed).
 
 ### Memory
 
-* 0x8c004000 to 0x8c00f000: the stub (about 3.2 KB of it free)
+* 0x8c004000 to 0x8c00f000: the stub (about 3 KB of it free)
 * 0x8c00f000 to 0x8c010000: its stack
 * from 0x8c010000: the program, whose uploaded image has to end below 0x8cffe000
 * 0x8cffe000 to 0x8d000000: the unpacker's state while an upload comes in, and the program's (its stack) once it runs
@@ -73,4 +75,5 @@ exited and its code, or why it failed).
 * `src/stub/stub.c`: the loop, uploads, dcload's calls, memory, and the screen's text.
 * `src/stub/screen.c`: lines in the BIOS's font, drawn into the current framebuffer.
 * `src/console/net.c`: the Broadband Adapter, Ethernet, ARP, IPv4, UDP and DHCP; built into both the stub and `liblucid`.
+  `src/console/net_kos.c`, in `liblucid` only, carries lucid's frames on KallistiOS's networking.
 * `src/stub/stub.ld`, `src/loader/loader.ld`: where each goes in memory.

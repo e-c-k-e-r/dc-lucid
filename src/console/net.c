@@ -2,7 +2,8 @@
 // DMA. Its receive ring and transmit buffers are the adapter's own memory. Ethernet, ARP (answered), IPv4 and UDP only as far as the link
 // needs, and DHCP: the console's address leased, or built in (LUCID_IP), or link-local while no DHCP server answers. The start-up sequence
 // is KallistiOS's (hardware/network/broadband_adapter.c). Built twice: into the stub, and into a program's lucid (LUCID_NET_KOS), which
-// carries on with the stub's state
+// carries on with the stub's state; or, when the program's own networking (KallistiOS's) has the adapter, has another driver carry its
+// frames (net_kos.c)
 #include "net.h"
 
 #include <lucid/core.h>
@@ -58,8 +59,17 @@ enum { CMD_RESET = 0x10, CMD_RX = 0x08, CMD_TX = 0x04, CMD_RX_EMPTY = 0x01 };
 // (16 KB ring, no wrap, DMA bursts of 1 KB; frames to the console's address and broadcasts)
 #define RX_CONFIG ( ( 1u << 11 ) | ( 6u << 8 ) | 0x80u | 0x02u | 0x08u )
 
-// (the state: the stub's, wherever it is running)
+// (the state: the stub's, wherever it is running; and whether this driver has the adapter)
 static lucid_net* S = NULL;
+static int driving = 0;
+#ifdef LUCID_NET_KOS
+// (another driver carrying lucid's frames: its transmit, and the console's address as it has it; a program's only)
+static void ( *carrierSend )( const uint8_t* a, size_t an, const uint8_t* b, size_t bn ) = NULL;
+static uint32_t ( *carrierAddress )( void ) = NULL;
+#else
+#define carrierSend ( (void ( * )( const uint8_t*, size_t, const uint8_t*, size_t )) 0 )
+#define carrierAddress ( (uint32_t( * )( void )) 0 )
+#endif
 
 static int waitFor( uint32_t address, uint32_t mask, uint32_t value ) {
 	for ( int i = 0; i < 100000; ++i )
@@ -75,9 +85,10 @@ static int detect( void ) {
 }
 
 // the chip as this driver left it: its ring, its receiver as set (bit 6 reads as the EEPROM's type, whatever was written), and its interrupts
-// off (KallistiOS's driver turns them on)
+// off (KallistiOS's driver turns them on); and the bridge's interrupt on (KallistiOS's detection turns it off first thing)
 static int ours( void ) {
-	return r16( NIC( INTRMASK ) ) == 0 && r32( NIC( RXBUF ) ) == RTL_MEM && ( r32( NIC( RXCONFIG ) ) & 0xFFBFu ) == RX_CONFIG;
+	return r16( NIC( INTRMASK ) ) == 0 && r32( NIC( RXBUF ) ) == RTL_MEM && ( r32( NIC( RXCONFIG ) ) & 0xFFBFu ) == RX_CONFIG &&
+	       r32( GAPS + 0x1414 ) == 1;
 }
 
 static int startBridge( void ) {
@@ -170,6 +181,10 @@ static void restartReceive( void ) {
 // a frame of two parts (headers, then a payload), packed into the next transmit buffer a word at a time, and sent; dropped if the buffer is
 // still the chip's after a while (the link sends it again)
 static void transmit( const uint8_t* a, size_t an, const uint8_t* b, size_t bn ) {
+	if ( carrierSend ) {
+		carrierSend( a, an, b, bn );
+		return;
+	}
 	const uint32_t status = NIC( TXSTATUS0 + 4u * S->curTx );
 	if ( !waitFor( status, 0x2000, 0x2000 ) ) return;
 	const uint32_t to = MEM( TX_AT + S->curTx * TX_LEN );
@@ -324,22 +339,37 @@ static void onArp( const uint8_t* p, size_t size ) {
 	transmit( r, sizeof( r ), NULL, 0 );
 }
 
-static void onIp( const uint8_t* p, size_t size, uint32_t now, void ( *datagram )( const uint8_t*, size_t ) ) {
+// a UDP datagram's header in an Ethernet frame (IPv4, not fragmented, its lengths right), and where it was sent; NULL if not one
+static const uint8_t* udpIn( const uint8_t* p, size_t size, uint32_t* to ) {
 	const uint8_t* ip = p + 14;
-	if ( size < 14 + 28 || ( ip[0] >> 4 ) != 4 || ip[9] != 17 || ( get16( ip + 6 ) & 0x3FFF ) ) return; // (IPv4, UDP, not fragmented)
+	if ( size < 14 + 28 || get16( p + 12 ) != 0x0800 || ( ip[0] >> 4 ) != 4 || ip[9] != 17 || ( get16( ip + 6 ) & 0x3FFF ) ) return NULL;
 	const size_t header = (size_t) ( ip[0] & 15 ) * 4, total = get16( ip + 2 );
-	if ( header < 20 || total < header + 8 || 14 + total > size ) return;
-	const uint32_t to = get32( ip + 16 ), address = S->address, mask = S->mask;
-	const int forUs = to == 0xFFFFFFFFu || ( address && ( to == address || ( mask && ( to & mask ) == ( address & mask ) && ( to | mask ) == 0xFFFFFFFFu ) ) );
+	if ( header < 20 || total < header + 8 || 14 + total > size ) return NULL;
 	const uint8_t* udp = ip + header;
+	const size_t length = get16( udp + 4 );
+	if ( length < 8 || header + length > total ) return NULL;
+	*to = get32( ip + 16 );
+	return udp;
+}
+
+// (a datagram for the link: where it came from kept, for the PC to be adopted from)
+static void keep( const uint8_t* p, const uint8_t* udp ) {
+	memcpy( from.mac, p + 6, 6 );
+	from.ip = get32( p + 26 );
+	from.port = get16( udp );
+}
+
+static void onIp( const uint8_t* p, size_t size, uint32_t now, void ( *datagram )( const uint8_t*, size_t ) ) {
+	uint32_t to;
+	const uint8_t* udp = udpIn( p, size, &to );
+	if ( !udp ) return;
+	const uint32_t address = S->address, mask = S->mask;
+	const int forUs = to == 0xFFFFFFFFu || ( address && ( to == address || ( mask && ( to & mask ) == ( address & mask ) && ( to | mask ) == 0xFFFFFFFFu ) ) );
 	const uint16_t toPort = get16( udp + 2 );
 	const size_t length = get16( udp + 4 );
-	if ( length < 8 || header + length > total ) return;
 	if ( toPort == 68 && S->dhcp.state != DHCP_OFF ) dhcpInput( udp + 8, length - 8, now ); // (to the address being offered, perhaps)
 	else if ( forUs && toPort == LUCID_UDP_CONSOLE ) {
-		memcpy( from.mac, p + 6, 6 );
-		from.ip = get32( ip + 12 );
-		from.port = get16( udp );
+		keep( p, udp );
 		datagram( udp + 8, length - 8 );
 	}
 }
@@ -355,6 +385,7 @@ int net_start( lucid_net* net, uint32_t now ) {
 		S = NULL;
 		return -1;
 	}
+	driving = 1;
 	if ( net->magic != LUCID_NET_MAGIC ) {
 		// (the first time: an address to get; after another driver had the adapter, the one there is kept)
 		const uint8_t mac[6] = { net->mac[0], net->mac[1], net->mac[2], net->mac[3], net->mac[4], net->mac[5] };
@@ -373,10 +404,10 @@ int net_start( lucid_net* net, uint32_t now ) {
 
 int net_attach( lucid_net* net, uint32_t now ) {
 	if ( !net || net->magic != LUCID_NET_MAGIC ) return -1;
+	S = net; // (the PC kept, whoever drives the adapter)
 	suspendDma( 1 );
-	const int mine = ours();
+	driving = ours();
 	suspendDma( 0 );
-	if ( !mine ) return -1;
 	// (its times, from the last owner's clock to this one's)
 	const uint32_t by = now - net->clock;
 	net->broadcastAt += by;
@@ -384,17 +415,16 @@ int net_attach( lucid_net* net, uint32_t now ) {
 	net->dhcp.renewAt += by;
 	net->dhcp.startedAt += by;
 	net->clock = now;
-	S = net;
-	return 0;
+	return driving ? 0 : -1;
 }
 
 void net_poll( uint32_t now, void ( *datagram )( const uint8_t* data, size_t size ) ) {
-	if ( !S ) return;
+	if ( !S || !driving ) return;
 	S->clock = now;
 	suspendDma( 1 );
 	if ( !ours() ) { // (another driver took it: let go, until it is started again)
 		suspendDma( 0 );
-		S = NULL;
+		driving = 0;
 		return;
 	}
 	const uint16_t status = r16( NIC( INTRSTATUS ) );
@@ -416,7 +446,7 @@ void net_poll( uint32_t now, void ( *datagram )( const uint8_t* data, size_t siz
 		suspendDma( 0 ); // (the link may take a while with what it is handed)
 		if ( type == 0x0806 ) onArp( p, length );
 		else if ( type == 0x0800 ) onIp( p, length, now, datagram );
-		if ( !S ) return;
+		if ( !driving ) return;
 		suspendDma( 1 );
 	}
 	dhcpPoll( now );
@@ -424,12 +454,14 @@ void net_poll( uint32_t now, void ( *datagram )( const uint8_t* data, size_t siz
 }
 
 void net_send( const uint8_t* data, size_t size, uint32_t now ) {
-	if ( !S || !S->address ) return;
+	// (another driver's: the address its ARP answers for)
+	const uint32_t address = !S ? 0 : carrierAddress ? carrierAddress() : driving ? S->address : 0;
+	if ( !address ) return;
 	if ( !S->pcKnown && now - S->broadcastAt < 1000 ) return;
 	S->broadcastAt = now;
 	suspendDma( 1 );
-	if ( S->pcKnown ) sendUdp( S->pc.mac, S->pc.ip, S->address, LUCID_UDP_CONSOLE, S->pc.port, data, size );
-	else sendUdp( everyone, 0xFFFFFFFFu, S->address, LUCID_UDP_CONSOLE, LUCID_UDP_PC, data, size );
+	if ( S->pcKnown ) sendUdp( S->pc.mac, S->pc.ip, address, LUCID_UDP_CONSOLE, S->pc.port, data, size );
+	else sendUdp( everyone, 0xFFFFFFFFu, address, LUCID_UDP_CONSOLE, LUCID_UDP_PC, data, size );
 	suspendDma( 0 );
 }
 
@@ -441,4 +473,32 @@ void net_adopt( void ) {
 	S->pcKnown = 1;
 }
 
-uint32_t net_address( void ) { return S ? S->address : 0; }
+uint32_t net_address( void ) { return S && driving ? S->address : 0; }
+
+int net_alive( void ) {
+	if ( driving ) {
+		suspendDma( 1 );
+		driving = ours();
+		suspendDma( 0 );
+	}
+	return driving;
+}
+
+#ifdef LUCID_NET_KOS
+int net_carrier( void ( *send )( const uint8_t* a, size_t an, const uint8_t* b, size_t bn ), uint32_t ( *address )( void ) ) {
+	if ( send && !S ) return -1;
+	if ( send ) driving = 0;
+	carrierSend = send;
+	carrierAddress = address;
+	return 0;
+}
+
+int net_frame( const uint8_t* frame, size_t size, void ( *bytes )( const uint8_t* data, size_t size ) ) {
+	uint32_t to;
+	const uint8_t* udp = udpIn( frame, size, &to );
+	if ( !udp || get16( udp + 2 ) != LUCID_UDP_CONSOLE ) return 0;
+	keep( frame, udp );
+	bytes( udp + 8, (size_t) get16( udp + 4 ) - 8 );
+	return 1;
+}
+#endif

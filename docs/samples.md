@@ -35,6 +35,12 @@ A `liblucid` program showing what's on the controller ports: each device's name 
 triggers, a keyboard's keys, a mouse's movement and buttons. They're drawn on the screen as they are, and logged as they change. It also
 shows the maple bus's own counts (vblanks, transfers, the ports scanned), and devices that are plugged in late or unplugged.
 
+## `net.c`
+
+A `liblucid` program with networking of its own: `INIT_NET` and `LUCID_KOS_NET`, so lucid carries on through KallistiOS's driver when the
+stub is on the network. It runs a UDP echo on port 9001 with KallistiOS's sockets, and broadcasts a datagram to port 9002 each second until
+something reaches it (so a PC behind an address translation, as Flycast's network is, can answer).
+
 ## `socket.c`
 
 A `liblucid` program with a port: an echo on 9000. Whatever a client sends comes back unchanged, and connections opening and closing are

@@ -14,10 +14,16 @@ extern "C" {
 #endif
 
 // from main, early: 0 when the link is up (the PC answers later; nothing waits for it), -1 when the program was not started by lucid's stub
-// (booted from a disc, or under dcload: the port is left as it was), or the stub's network adapter is no longer as it left it (the
-// program's own networking, KallistiOS's, started it: then the program's output, /pc and GDB go through the stub, while it can). `name`
-// is what the PC is told
+// (booted from a disc, or under dcload: the port is left as it was), or the stub's network adapter has been taken by the program's own
+// networking (KallistiOS's) without LUCID_KOS_NET. `name` is what the PC is told
 int lucid_init( const char* name );
+// a program that starts KallistiOS's own networking (INIT_NET, or net_init()), once at file scope: when the stub reaches the PC by network,
+// lucid's frames go through KallistiOS's driver while it has the adapter. Without it such a program loses lucid there (a program without
+// networking shouldn't have it: it keeps KallistiOS's network stack in)
+#define LUCID_KOS_NET \
+	extern const int lucid_kos_net; \
+	__attribute__( ( used ) ) static const int* const lucid_kos_net_used = &lucid_kos_net
+
 // whether lucid's stub started the program
 int lucid_present( void );
 // (at exit by itself: the port and dcload's transport given back to the stub)

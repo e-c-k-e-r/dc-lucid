@@ -123,5 +123,21 @@ These work as soon as `lucid_init` has returned, with no other code in the progr
 * TMU1, while a profile runs.
 * dcload's calls: `liblucid` replaces them with its own (`dcload_syscall_set`), and puts the stub's back at exit.
 
-On the network, `liblucid` and KallistiOS's own networking (`INIT_NET`, or `net_init()`) can't share the adapter yet: starting KallistiOS's
-resets it. A program that does so before `lucid_init` gets -1 from it; one that does so after loses the link until it exits.
+## With KallistiOS's networking
+
+A program that starts KallistiOS's own networking (`INIT_NET`, or `net_init()`) takes the adapter from lucid's driver. With `LUCID_KOS_NET`
+written once at file scope, `liblucid` then carries on through KallistiOS's driver: it sends through it, and takes the frames for lucid's
+port from what it receives before KallistiOS's stack sees them. Everything else is the program's.
+
+```c
+KOS_INIT_FLAGS( INIT_DEFAULT | INIT_NET );
+LUCID_KOS_NET;
+```
+
+* It's opt-in because its hook keeps KallistiOS's whole network stack in the program, which one without networking shouldn't carry.
+* Without it, such a program gets -1 from `lucid_init` (networking started first), or loses the link when its networking starts.
+* Starting KallistiOS's networking resets the adapter and renegotiates the link, so the link pauses for a moment (frames lost meanwhile
+  are sent again), and KallistiOS's DHCP may give the console another address; the PC follows it.
+* Networking started before `lucid_init` (`INIT_NET`) is the cleaner case: a `net_init()` later races `liblucid`'s own driver for a moment.
+
+The whole program: [`samples/net.c`](../samples/net.c).
