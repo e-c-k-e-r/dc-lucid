@@ -89,6 +89,8 @@ static void onHello( lucid_link* link, uint8_t flags, const uint8_t* p, size_t s
 	peer.capabilities = get32( p + 10 );
 	size_t name = size - 14 < sizeof( peer.name ) - 1 ? size - 14 : sizeof( peer.name ) - 1;
 	memcpy( peer.name, p + 14, name );
+	// (its own, come back: a line that echoes, as a pty does with no one on it)
+	if ( peer.role == link->self.role && peer.session == link->self.session ) return;
 	// (another session than the one known, or none yet: from nothing; the same one again: a HELLO sent twice)
 	if ( !link->ready || peer.session != link->peer.session ) start( link, &peer );
 	if ( !( flags & LUCID_REPLY ) ) sendHello( link, LUCID_REPLY, now );

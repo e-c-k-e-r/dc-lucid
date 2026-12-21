@@ -256,6 +256,25 @@ static void testHelloTwice() {
 	CHECK( a.received[1] == sb.sent[1] );
 }
 
+// an end on a line that echoes (a pty with no one on it): its own HELLOs come back, and are not a peer
+static void testEcho() {
+	std::mt19937 random( 4 );
+	uint32_t clock = 1000;
+	Pipe loop;
+	loop.random = &random;
+	loop.clock = &clock;
+	End a;
+	a.out = &loop;
+	a.random = &random;
+	a.start( LUCID_ROLE_STUB, 0xC1, "stub", 4, 1024, clock );
+	for ( int step = 0; step < 3000; ++step ) {
+		++clock;
+		loop.deliver( &a.link );
+		lucid_link_poll( &a.link, clock );
+	}
+	CHECK( a.sessions == 0 && !lucid_link_ready( &a.link ) );
+}
+
 int main() {
 	testCrc();
 	testCobs();
@@ -269,6 +288,7 @@ int main() {
 	exchange( 0.1, 0.1, 0.1, 20, 0.1, 300, 7 );
 	testRestart();
 	testHelloTwice();
+	testEcho();
 	std::printf( failures ? "%d FAILED\n" : "all passed\n", failures );
 	return failures ? 1 : 0;
 }
