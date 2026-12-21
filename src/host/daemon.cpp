@@ -79,7 +79,8 @@ bool Daemon::start( std::string& error ) {
 			}
 		} );
 	}
-	say( "on " + transport->describe() + " at " + std::to_string( options.baud ) + " baud; control " + options.listen + ":" + std::to_string( boundControl ) +
+	const bool serial = options.transport.rfind( "udp", 0 ) != 0 && options.transport.rfind( "tcp:", 0 ) != 0;
+	say( "on " + transport->describe() + ( serial ? " at " + std::to_string( options.baud ) + " baud" : "" ) + "; control " + options.listen + ":" + std::to_string( boundControl ) +
 		", console :" + std::to_string( boundConsole ) + ", gdb :" + std::to_string( boundGdb ) + "; /pc is " + files.root() );
 	return true;
 }
@@ -189,7 +190,12 @@ void Daemon::reboot( uint32_t now ) {
 }
 
 void Daemon::sessionStarted( const lucid_hello& peer ) {
-	say( std::string( "the console's " ) + roleName( peer.role ) + " (" + peer.name + ") is here" );
+	std::string on;
+	{
+		std::lock_guard<std::mutex> lock( transportMutex );
+		if ( transport ) on = " on " + transport->describe();
+	}
+	say( std::string( "the console's " ) + roleName( peer.role ) + " (" + peer.name + ") is here" + on );
 	// (what was in flight is gone, and the files it had open)
 	outgoing.clear();
 	incoming.clear();
@@ -683,8 +689,10 @@ void Daemon::onControlCommand( Client& c, const std::string& command, std::vecto
 void Daemon::startUpload( uint32_t now ) {
 	push->uploading = true;
 	push->deadline = now + 600000; // (a 3 MB program at 78 KB/s is under a minute; slower links, longer)
-	// (packed with what both ends have, each record with whichever packs it smallest)
-	const uint32_t methods = link.peer.capabilities & packMethods();
+	// (packed with what both ends have, each record with whichever packs it smallest; over a network adapter not LZMA, which the console
+	// unpacks slower than the network brings it: there LZ4 is the quickest, by several times)
+	uint32_t methods = link.peer.capabilities & packMethods();
+	if ( options.transport.rfind( "udp", 0 ) == 0 ) methods &= ~( 1u << LUCID_PACK_LZMA );
 	size_t sent = 0;
 	for ( auto& m : uploadMessages( push->program, lucid_link_payload( &link ), push->name, true, methods ) ) {
 		sent += m.size();

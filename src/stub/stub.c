@@ -1,6 +1,7 @@
-// lucid's stub: resident at 0x8c004000 (dcload's place), no OS, the serial port polled with interrupts masked. It takes programs from the PC
-// (written where they say, through the cache, written back before one runs), runs them, and while one runs answers its dcload syscalls over
-// the link: KallistiOS finds dcload's magic, so the program's console output, /pc and GDB come here. A program's EXIT syscall brings it back
+// lucid's stub: resident at 0x8c004000 (dcload's place), no OS, the serial port and a Broadband Adapter polled with interrupts masked. It
+// takes programs from the PC (written where they say, through the cache, written back before one runs), runs them, and while one runs answers
+// its dcload syscalls over the link: KallistiOS finds dcload's magic, so the program's console output, /pc and GDB come here. A program's
+// EXIT syscall brings it back. The PC is listened for on both; frames go to both until it answers on one, then only to that one
 #include <lucid/core.h>
 #include <lucid/messages.h>
 #include <lucid/unpack.h>
@@ -11,6 +12,7 @@
 #include <string.h>
 
 #include "../console/scif.h"
+#include "net.h"
 #include "screen.h"
 
 #ifndef LUCID_BAUD
@@ -20,10 +22,13 @@
 
 extern void lucid_restart( int code ) __attribute__( ( noreturn ) );
 extern void lucid_cache_purge( void );
+extern volatile uint32_t lucid_via; // (the header's: LUCID_VIA_, where the PC's last session came from; 0 none yet)
 
 static lucid_link channelLink;
 static volatile int running = 0;
 static uint32_t session = 0;
+static int networked = 0; // (an adapter found)
+static uint32_t inputVia = 0; // (where what the link is being given came from)
 
 // (P2: the same memory, uncached; P1: cached. A program's memory is written through the cache, as everything else the stub does with it:
 // every way into the stub writes the cache back first, and so does running a program)
@@ -85,11 +90,27 @@ static inline void drainReceive( void ) {
 
 static void onWrite( void* user, const uint8_t* bytes, size_t size ) {
 	(void) user;
+	if ( networked && lucid_via != LUCID_VIA_SERIAL ) net_send( bytes, size, ms );
+	if ( lucid_via == LUCID_VIA_NET ) return;
 	while ( size-- ) {
 		while ( ( ( SCIF_FDR >> 8 ) & 0x1F ) >= 16 ) drainReceive();
 		SCIF_FTDR = *bytes++;
 		SCIF_FSR = (uint16_t) ( SCIF_FSR & ~( SCIF_FSR_TDFE | SCIF_FSR_TEND ) );
 	}
+}
+
+// a datagram from the network: a frame, whole
+static void onDatagram( const uint8_t* data, size_t size ) {
+	inputVia = LUCID_VIA_NET;
+	lucid_link_input( &channelLink, data, size, ms );
+}
+
+// a PC's session: on the transport its HELLO came by, from now on
+static void onSession( void* user, const lucid_hello* peer ) {
+	(void) user;
+	(void) peer;
+	lucid_via = inputVia;
+	if ( inputVia == LUCID_VIA_NET ) net_adopt();
 }
 
 // text put together, up to `end`: what comes after it returned
@@ -140,7 +161,9 @@ static void service( void ) {
 		ringTail = ( ringTail + 1 ) % sizeof( ring );
 	}
 	tick();
+	inputVia = LUCID_VIA_SERIAL;
 	if ( n ) lucid_link_input( &channelLink, chunk, n, ms );
+	if ( networked ) net_poll( ms, onDatagram );
 	lucid_link_poll( &channelLink, ms );
 	if ( pending.due ) sendPending();
 	report();
@@ -227,7 +250,7 @@ static uint32_t runEntry = 0;
 // what the screen says: the link, and the last program
 enum { PROGRAM_NONE, PROGRAM_RECEIVING, PROGRAM_LOADED, PROGRAM_FAILED, PROGRAM_RUNNING, PROGRAM_EXITED };
 static struct { int state; int32_t code; const char* failure; } program;
-static struct { int ready, state, percent; } shown;
+static struct { int ready, state, percent; uint32_t via, address; } shown;
 
 static int inRam( uint32_t address, uint32_t size ) {
 	const uint32_t p = address & 0x1FFFFFFFu;
@@ -313,12 +336,21 @@ static void onUpload( const uint8_t* m, size_t size ) {
 static void show( void ) {
 	const int ready = lucid_link_ready( &channelLink );
 	const int percent = program.state == PROGRAM_RECEIVING ? (int) ( upload.got / ( upload.bytes / 100 + 1 ) ) : 0;
-	if ( ready == shown.ready && program.state == shown.state && percent == shown.percent ) return;
-	char link[64], what[64];
-	char* p = add( link, link + 63, "serial at " );
-	p = addNumber( p, link + 63, LUCID_BAUD );
-	p = add( p, link + 63, ready ? " baud: the PC is here" : " baud: waiting for the PC" );
+	const uint32_t address = networked ? net_address() : 0;
+	if ( ready == shown.ready && program.state == shown.state && percent == shown.percent && lucid_via == shown.via && address == shown.address ) return;
+	char serial[32], net[40], pc[32], what[64];
+	char* p = add( serial, serial + 31, "serial at " );
+	*add( addNumber( p, serial + 31, LUCID_BAUD ), serial + 31, " baud" ) = 0;
+	p = net;
+	if ( !networked ) p = add( p, net + 39, "no network adapter" );
+	else if ( !address ) p = add( p, net + 39, "network: asking for an address" );
+	else
+		for ( int shift = 24; shift >= 0; shift -= 8 ) {
+			p = add( p, net + 39, shift == 24 ? "network at " : "." );
+			p = addNumber( p, net + 39, (int32_t) ( ( address >> shift ) & 255 ) );
+		}
 	*p = 0;
+	*add( pc, pc + 31, !ready ? "waiting for the PC" : lucid_via == LUCID_VIA_NET ? "the PC is here, by network" : "the PC is here, by serial" ) = 0;
 	char* const end = what + 63;
 	p = what;
 	switch ( program.state ) {
@@ -337,10 +369,14 @@ static void show( void ) {
 	}
 	*p = 0;
 	// (the font's ROM busy: again next turn)
-	if ( ( screen_line( 0, "lucid", 255 ) | screen_line( 2, link, 170 ) | screen_line( 3, what, 170 ) ) != 0 ) return;
+	if ( ( screen_line( 0, "lucid", 255 ) | screen_line( 2, serial, 170 ) | screen_line( 3, net, 170 ) | screen_line( 5, pc, 170 ) |
+	       screen_line( 6, what, 170 ) ) != 0 )
+		return;
 	shown.ready = ready;
 	shown.state = program.state;
 	shown.percent = percent;
+	shown.via = lucid_via;
+	shown.address = address;
 }
 
 // the screen as the display is now, cleared, and what the stub has to say on it
@@ -445,7 +481,7 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 }
 
 static void startLink( void ) {
-	static const lucid_callbacks callbacks = { NULL, onWrite, onReceive, NULL };
+	static const lucid_callbacks callbacks = { NULL, onWrite, onReceive, onSession };
 	lucid_hello self;
 	memset( &self, 0, sizeof( self ) );
 	self.role = LUCID_ROLE_STUB;
@@ -660,6 +696,7 @@ void lucid_stub_main( void ) {
 	scif_init( LUCID_BAUD );
 	newScreen();
 	calibrate();
+	networked = net_start( ms ) == 0;
 	startLink();
 	loop();
 }
@@ -670,6 +707,7 @@ void lucid_stub_after( int code ) {
 	running = 0;
 	scif_init( LUCID_BAUD );
 	startClock();
+	if ( networked ) net_resume( ms );
 	ringHead = ringTail = 0;
 	gdbHead = gdbTail = 0;
 	program.state = PROGRAM_EXITED;
@@ -684,5 +722,11 @@ void lucid_stub_after( int code ) {
 void* memcpy( void* d, const void* s, size_t n ) { uint8_t* a = d; const uint8_t* b = s; while ( n-- ) *a++ = *b++; return d; }
 void* memset( void* d, int c, size_t n ) { uint8_t* a = d; while ( n-- ) *a++ = (uint8_t) c; return d; }
 size_t strlen( const char* s ) { size_t n = 0; while ( s[n] ) ++n; return n; }
+int memcmp( const void* a, const void* b, size_t n ) {
+	const uint8_t *x = a, *y = b;
+	for ( ; n; --n, ++x, ++y )
+		if ( *x != *y ) return *x - *y;
+	return 0;
+}
 size_t strnlen( const char* s, size_t m ) { size_t n = 0; while ( n < m && s[n] ) ++n; return n; }
 char* strcpy( char* d, const char* s ) { char* a = d; while ( ( *a++ = *s++ ) ) {} return d; }

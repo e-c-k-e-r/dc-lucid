@@ -28,6 +28,12 @@ extern "C" {
 enum { LUCID_DATA = 0, LUCID_ACK = 1, LUCID_HELLO = 2 };
 enum { LUCID_END = 1, LUCID_REPLY = 2 };
 enum { LUCID_ROLE_HOST = 1, LUCID_ROLE_PROGRAM = 2, LUCID_ROLE_STUB = 3 };
+// how lucid's stub reaches the PC (its header says, at +16: 0 not yet)
+enum { LUCID_VIA_SERIAL = 1, LUCID_VIA_NET = 2 };
+// over UDP (a console's network adapter): each datagram one frame as encoded, delimiters and all, between these ports (the PC's, the
+// console's)
+#define LUCID_UDP_PC 7779
+#define LUCID_UDP_CONSOLE 7780
 enum {
 	LUCID_CHANNEL_CONTROL = 0,
 	LUCID_CHANNEL_LOG = 1,

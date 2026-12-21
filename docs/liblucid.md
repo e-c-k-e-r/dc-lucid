@@ -40,6 +40,8 @@ int main( int argc, char** argv ) {
 
 * `lucid_init( name )` starts the link and returns right away. The PC is told `name`, which `lucid status` shows. It returns -1, and leaves
   the serial port alone, when lucid's stub didn't start the program (booted from its own disc, or run by dcload), so the same build can ship.
+  For now it also returns -1 when the stub reaches the PC over the network: the program then runs as one without `liblucid` would, its
+  output and `/pc` through the stub.
 * `lucid_poll()` should be called once a frame or so. It handles the PC's requests that need the program's own thread: for now, the request
   to exit.
 * `lucid_on_exit( handler )` sets what to do when the PC wants the program to stop (`lucid push` of another, or `lucid exit`). The handler

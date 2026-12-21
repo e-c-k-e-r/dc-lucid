@@ -842,6 +842,9 @@ int lucid_present( void ) {
 int lucid_init( const char* name ) {
 	if ( running ) return 0;
 	if ( !lucid_present() ) return -1;
+	// (the stub on the network: the serial port has no PC on it; the stub keeps the link, and answers dcload's calls for the program. An
+	// older stub's +16 is an instruction, never LUCID_VIA_NET)
+	if ( ( (const volatile uint32_t*) 0x8c004000 )[4] == LUCID_VIA_NET ) return -1;
 	strncpy( programName, name ? name : "program", sizeof( programName ) - 1 );
 	sem_init( &fileDone, 0 );
 	// (the polled clock: how often its loop goes round in 10 ms)

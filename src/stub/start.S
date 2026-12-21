@@ -7,6 +7,9 @@ _start:
 	.long	0xdeadbeef		! (+4: dcload's magic)
 	.long	_lucid_syscall		! (+8: its syscall: r4 the command, r5-r7 its parameters)
 	.ascii	"LUCD"			! (+12: lucid's, not dcload's: a program's lucid takes the port only from this one)
+	.global	_lucid_via
+_lucid_via:
+	.long	0			! (+16: how the PC is reached, LUCID_VIA_: a program's lucid takes the serial port only if by it)
 
 start:
 	mov.l	sr_value, r0

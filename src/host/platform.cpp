@@ -1,7 +1,12 @@
 #include "platform.h"
 
+#include <lucid/core.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -174,9 +179,109 @@ struct TcpTransport : Transport {
 	std::string describe() const override { return name; }
 };
 
+// UDP to a console's network adapter: each datagram one frame as encoded (lucid/core.h). The console is the one whose frames come, wherever
+// they come from (DHCP may move it), or the one given. While there is none, what goes out is broadcast at most once a second: the link's
+// HELLOs, which a console still in an old session answers (its own HELLOs are broadcast only while it has none)
+struct UdpTransport : Transport {
+	using native_t = decltype( ::socket( 0, 0, 0 ) );
+	native_t s;
+	std::string name;
+	std::mutex lock;
+	sockaddr_in console{};
+	bool known = false;
+	std::atomic<bool> closed{ false };
+	uint32_t broadcastAt = 0;
+	UdpTransport( native_t s, std::string name ) : s( s ), name( std::move( name ) ) {}
+	~UdpTransport() override { os::closeSocket( (os::socket_t) s ); }
+	// (a frame whole, its CRC right: the console's)
+	static bool isFrame( const uint8_t* data, size_t size ) {
+		if ( size < 3 || data[0] != 0 || data[size - 1] != 0 ) return false;
+		std::vector<uint8_t> frame( size );
+		const long n = lucid_cobs_decode( data + 1, size - 2, frame.data() );
+		if ( n < LUCID_HEADER + LUCID_TRAILER ) return false;
+		const uint8_t* crc = frame.data() + n - LUCID_TRAILER;
+		return lucid_crc32( 0, frame.data(), (size_t) n - LUCID_TRAILER ) == ( (uint32_t) crc[0] | (uint32_t) crc[1] << 8 | (uint32_t) crc[2] << 16 | (uint32_t) crc[3] << 24 );
+	}
+	long read( uint8_t* data, size_t size ) override {
+		if ( closed ) return -1;
+		sockaddr_in from{};
+		socklen_t fromSize = sizeof( from );
+		const long n = (long) ::recvfrom( s, (char*) data, (int) size, 0, (sockaddr*) &from, &fromSize );
+		if ( closed ) return -1;
+		if ( n <= 0 ) return 0; // (the timeout, or Windows saying an earlier datagram found no one: again)
+		if ( !isFrame( data, (size_t) n ) ) return 0;
+		std::lock_guard<std::mutex> guard( lock );
+		if ( !known || from.sin_addr.s_addr != console.sin_addr.s_addr || from.sin_port != console.sin_port ) {
+			console = from;
+			known = true;
+		}
+		return n;
+	}
+	bool write( const uint8_t* data, size_t size ) override {
+		std::lock_guard<std::mutex> guard( lock );
+		sockaddr_in to = console;
+		if ( !known ) {
+			const uint32_t now = os::millis();
+			if ( now - broadcastAt < 1000 ) return true;
+			broadcastAt = now;
+			to.sin_family = AF_INET;
+			to.sin_port = htons( LUCID_UDP_CONSOLE );
+			to.sin_addr.s_addr = htonl( INADDR_BROADCAST );
+		}
+		::sendto( s, (const char*) data, (int) size, 0, (const sockaddr*) &to, sizeof( to ) );
+		return true;
+	}
+	void close() override { closed = true; }
+	std::string describe() const override {
+		std::lock_guard<std::mutex> guard( const_cast<std::mutex&>( lock ) );
+		if ( !known ) return name;
+		char text[INET_ADDRSTRLEN] = "";
+		inet_ntop( AF_INET, &console.sin_addr, text, sizeof( text ) );
+		return name + " (the console at " + text + ")";
+	}
+};
+
+static std::unique_ptr<Transport> openUdp( const std::string& host, std::string& error ) {
+	const auto s = ::socket( AF_INET, SOCK_DGRAM, 0 );
+	if ( (os::socket_t) s == os::BAD_SOCKET ) { error = "socket()"; return nullptr; }
+	int one = 1;
+	setsockopt( s, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof( one ) );
+	setsockopt( s, SOL_SOCKET, SO_BROADCAST, (const char*) &one, sizeof( one ) );
+	// (a reader that looks up now and then: whether it was closed)
+#ifdef _WIN32
+	DWORD timeout = 500;
+	// (and no WSAECONNRESET for a datagram an earlier one's ICMP answered)
+	BOOL no = FALSE;
+	DWORD bytes = 0;
+	WSAIoctl( s, _WSAIOW( IOC_VENDOR, 12 ), &no, sizeof( no ), nullptr, 0, &bytes, nullptr, nullptr );
+#else
+	timeval timeout{ 0, 500000 };
+#endif
+	setsockopt( s, SOL_SOCKET, SO_RCVTIMEO, (const char*) &timeout, sizeof( timeout ) );
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_port = htons( LUCID_UDP_PC );
+	address.sin_addr.s_addr = htonl( INADDR_ANY );
+	if ( bind( s, (sockaddr*) &address, sizeof( address ) ) != 0 ) {
+		error = "cannot listen on UDP port " + std::to_string( LUCID_UDP_PC );
+		os::closeSocket( (os::socket_t) s );
+		return nullptr;
+	}
+	auto t = std::make_unique<UdpTransport>( s, "udp :" + std::to_string( LUCID_UDP_PC ) );
+	if ( !host.empty() ) {
+		sockaddr_in console;
+		if ( !os::resolve( host, LUCID_UDP_CONSOLE, console, error ) ) return nullptr;
+		t->console = console;
+		t->known = true;
+	}
+	return t;
+}
+
 std::unique_ptr<Transport> openSerial( const std::string& path, uint32_t baud, std::string& error );
 
 std::unique_ptr<Transport> openTransport( const std::string& spec, uint32_t baud, std::string& error ) {
+	if ( spec == "udp" ) return openUdp( "", error );
+	if ( spec.rfind( "udp:", 0 ) == 0 ) return openUdp( spec.substr( 4 ), error );
 	if ( spec.rfind( "tcp:", 0 ) == 0 ) {
 		std::string host;
 		uint16_t port;

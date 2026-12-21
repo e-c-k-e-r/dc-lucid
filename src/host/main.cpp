@@ -15,7 +15,7 @@
 using namespace lucid;
 
 static const char* USAGE =
-	"lucid serve <serial device | pty | tcp:host:port> [--baud N] [--root DIR] [--listen HOST] [--ports CONTROL,CONSOLE,GDB] [--log FILE] [--quiet]\n"
+	"lucid serve <serial device | pty | tcp:host:port | udp[:console]> [--baud N] [--root DIR] [--listen HOST] [--ports CONTROL,CONSOLE,GDB] [--log FILE] [--quiet]\n"
 	"lucid [--at HOST:PORT] push PROGRAM.elf     upload a program and run it (a running one is asked to go back to the stub first)\n"
 	"lucid [--at HOST:PORT] run PROGRAM.elf [--timeout S]\n"
 	"                                            push it, its log until it ends, and its exit code as lucid's (124: timed out; 125: lucid\n"

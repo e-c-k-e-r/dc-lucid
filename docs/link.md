@@ -4,7 +4,8 @@ The link (`include/lucid/core.h`, `src/core/link.c`, `src/core/framing.c`) is th
 freestanding C, with no allocation and no OS: the caller feeds it bytes and the time, and it calls back with frames to send and payloads
 received. The stub, `liblucid` and `lucid serve` all use the same code.
 
-A new transport (a Broadband Adapter, say) only has to carry bytes both ways. Everything above it stays the same.
+A transport only has to carry bytes both ways; everything above it stays the same. Over UDP (a Broadband Adapter), each datagram is one
+frame as encoded, its delimiters too, between the PC's port 7779 and the console's 7780.
 
 ## Frames
 

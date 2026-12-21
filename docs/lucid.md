@@ -8,6 +8,9 @@ other commands talk to a daemon over TCP.
 `lucid serve <transport> [options]` opens the transport and runs until it's stopped. The transport is one of:
 * a serial device: `/dev/ttyUSB0`, or `COM6` on Windows
 * a pty, such as Flycast's serial port
+* `udp`, for a console with a Broadband Adapter: lucid listens on UDP port 7779 and takes the console to be wherever its frames come from
+  (it broadcasts until the PC answers). Until it has heard from one, it broadcasts too, at most once a second
+* `udp:HOST`, the console at that address, for when broadcasts don't reach it
 * `tcp:host:port`, a byte stream over TCP
 
 Its options:
@@ -21,6 +24,8 @@ Its options:
 On Linux, `lucid serve` sets an FTDI cable's latency timer to 1 ms, which may need root. On Windows, set it in the COM port's advanced
 properties. Left at its default of 16 ms, the link is much slower.
 
+Over the network, Windows asks whether to let `lucid` through its firewall the first time: it needs UDP port 7779 open to the console.
+
 The console can come and go while it runs: a reboot, a program starting its own link, the cable being pulled. The commands don't need to
 know about it.
 
@@ -30,7 +35,7 @@ The commands reach the daemon at 127.0.0.1:7770, or wherever `--at HOST:PORT` (a
 
 * `push PROGRAM.elf` uploads a program and runs it. A `liblucid` program that's running is asked to exit first. Any other program is
   rebooted out of, since nothing can interrupt it. When built with `deps/lz4` and `deps/xz`, the upload is compressed, each part with
-  whichever packs it smaller.
+  whichever packs it smaller. Over the network only LZ4 is used: the console unpacks LZMA slower than the network brings it.
 * `run PROGRAM.elf [--timeout S]` pushes the program, prints its log until it ends, and exits with its exit code. It's meant for scripts and
   tests: 124 means it timed out, and 125 that lucid couldn't tell how it ended (the console rebooted, say).
 * `log` prints the program's log: the last 16 KB, then as it comes.

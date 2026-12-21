@@ -14,14 +14,16 @@ For the PC (Linux or Windows):
 * `cmake -S . -B build && cmake --build build`
 
 For the Dreamcast, with KallistiOS's `environ.sh` sourced:
-* `cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN && cmake --build build_dc`
+* `cmake -S . -B build_dc -DCMAKE_TOOLCHAIN_FILE=$KOS_CMAKE_TOOLCHAIN && cmake --build build_dc` (add `-DLUCID_IP=a.b.c.d` to give
+  the console a fixed network address instead of asking DHCP for one)
 * `$KOS_BASE/utils/gd-rom/bin/gd-rom --elf build_dc/lucid-loader.elf --output lucid.cdi -g LUCID ./path/to/your/files/` makes the disc
 * `cmake --install build_dc` installs `liblucid` into KallistiOS's addons
 
 ## Run
 
-Boot the disc, then start lucid on the cable's serial port (`COM6` or such on Windows):
+Boot the disc, then start lucid on the cable's serial port (`COM6` or such on Windows), or on the network for a Broadband Adapter:
 * `lucid serve /dev/ttyUSB0 --root ./path/to/your/files/`
+* `lucid serve udp --root ./path/to/your/files/` (it finds the console by its broadcasts; `udp:192.168.1.50` names one)
 
 Then, from another terminal:
 * `lucid push program.elf` runs a program
@@ -36,7 +38,8 @@ Additionally:
 * `lucid serve --listen 0.0.0.0` lets another PC drive it with `--at host:7770`
 * on Linux, lucid sets an FTDI cable's latency timer to 1 ms (which may need root); on Windows, set it in the port's advanced settings
 * Flycast works too: run it with `-config config:Debug.SerialConsoleEnabled=yes,config:Debug.SerialPTY=yes` and serve the pty it names
-  (screenshots also need `config:rend.EmulateFramebuffer=yes`)
+  (screenshots also need `config:rend.EmulateFramebuffer=yes`), or with its BBA: `-config network:EmulateBBA=yes,network:DCNet=no`
+  (DCNet is on by default, and would route the console's traffic through Flycast's own servers) and `lucid serve udp`
 
 For help, run `lucid --help`.
 

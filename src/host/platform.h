@@ -39,6 +39,7 @@ struct Transport {
 	virtual void close() = 0;
 	virtual std::string describe() const = 0;
 };
-// "tcp:host:port", or a serial device (/dev/ttyUSB0, a pty's /dev/pts/N, COM5) at `baud`
+// "tcp:host:port", "udp" (a console's network adapter, found by its broadcasts) or "udp:host" (that console), or a serial device
+// (/dev/ttyUSB0, a pty's /dev/pts/N, COM5) at `baud`
 std::unique_ptr<Transport> openTransport( const std::string& spec, uint32_t baud, std::string& error );
 } // namespace lucid
