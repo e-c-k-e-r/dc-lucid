@@ -10,6 +10,9 @@ _start:
 	.global	_lucid_via
 _lucid_via:
 	.long	0			! (+16: how the PC is reached, LUCID_VIA_: a program's lucid takes the serial port only if by it)
+	.global	_lucid_network
+_lucid_network:
+	.long	0			! (+20: the network's state, a lucid_net, if there is an adapter: a program's lucid carries it on)
 
 start:
 	mov.l	sr_value, r0

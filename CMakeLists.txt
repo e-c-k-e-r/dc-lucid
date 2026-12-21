@@ -45,13 +45,13 @@ if ( LUCID_CONSOLE )
 	set( BARE_FLAGS -ml -m4-single -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles -fno-PIC -fno-PIE -Wall -Wextra -Wno-unused-parameter -Wno-type-limits
 		-DLUCID_MAX_WINDOW=4 -DLUCID_BAUD=${LUCID_BAUD} ${LUCID_IP_FLAG} -D__DREAMCAST__ -D_arch_dreamcast=1 -D_arch_sub_pristine=1
 		-I${PROJECT_SOURCE_DIR}/include -isystem ${KOS_BASE}/include -isystem ${KOS_BASE}/kernel/arch/dreamcast/include )
-	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/stub/net.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
+	set( STUB_SOURCES ${PROJECT_SOURCE_DIR}/src/stub/start.S ${PROJECT_SOURCE_DIR}/src/stub/stub.c ${PROJECT_SOURCE_DIR}/src/stub/screen.c ${PROJECT_SOURCE_DIR}/src/console/net.c ${PROJECT_SOURCE_DIR}/src/core/link.c ${PROJECT_SOURCE_DIR}/src/core/framing.c )
 	# (unpacking for speed: LZMA's bits are the stub's work while an upload comes)
 	add_custom_command( OUTPUT stub.elf stub.bin
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -O2 -c ${PROJECT_SOURCE_DIR}/src/core/unpack.c -o stub-unpack.o
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -T ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${STUB_SOURCES} stub-unpack.o -lgcc -o stub.elf
 		COMMAND ${SH_OBJCOPY} -O binary stub.elf stub.bin
-		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/core/unpack.c ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/stub/net.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h ${PROJECT_SOURCE_DIR}/include/lucid/unpack.h
+		DEPENDS ${STUB_SOURCES} ${PROJECT_SOURCE_DIR}/src/core/unpack.c ${PROJECT_SOURCE_DIR}/src/stub/screen.h ${PROJECT_SOURCE_DIR}/src/console/net.h ${PROJECT_SOURCE_DIR}/src/stub/stub.ld ${PROJECT_SOURCE_DIR}/src/console/scif.h ${PROJECT_SOURCE_DIR}/include/lucid/core.h ${PROJECT_SOURCE_DIR}/include/lucid/messages.h ${PROJECT_SOURCE_DIR}/include/lucid/unpack.h
 		COMMENT "the stub" )
 	add_custom_command( OUTPUT lucid-loader.elf
 		COMMAND ${SH_GCC} ${BARE_FLAGS} -Wa,-I${CMAKE_CURRENT_BINARY_DIR} -T ${PROJECT_SOURCE_DIR}/src/loader/loader.ld ${PROJECT_SOURCE_DIR}/src/loader/loader.S -o lucid-loader.elf
@@ -59,9 +59,10 @@ if ( LUCID_CONSOLE )
 		COMMENT "the loader" )
 	add_custom_target( loader ALL DEPENDS lucid-loader.elf )
 	# lucid in a KallistiOS program: liblucid.a (the core in it), for the programs that want the link while they run
-	add_library( lucid STATIC src/console/lucid.c src/core/framing.c src/core/link.c src/core/pack.c )
+	add_library( lucid STATIC src/console/lucid.c src/console/net.c src/core/framing.c src/core/link.c src/core/pack.c )
 	target_include_directories( lucid PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> )
 	target_compile_options( lucid PRIVATE -Wall -Wextra -Wno-unused-parameter )
+	target_compile_definitions( lucid PRIVATE LUCID_NET_KOS ) # (the network's driver on KallistiOS's G2 bus functions)
 	install( TARGETS lucid ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} )
 	install( FILES include/lucid/lucid.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/lucid )
 	add_executable( lucid-program samples/program.c )

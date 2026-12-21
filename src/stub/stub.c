@@ -12,7 +12,7 @@
 #include <string.h>
 
 #include "../console/scif.h"
-#include "net.h"
+#include "../console/net.h"
 #include "screen.h"
 
 #ifndef LUCID_BAUD
@@ -23,11 +23,13 @@
 extern void lucid_restart( int code ) __attribute__( ( noreturn ) );
 extern void lucid_cache_purge( void );
 extern volatile uint32_t lucid_via; // (the header's: LUCID_VIA_, where the PC's last session came from; 0 none yet)
+extern lucid_net* volatile lucid_network; // (the header's: the network's state, for a program's lucid)
 
 static lucid_link channelLink;
 static volatile int running = 0;
 static uint32_t session = 0;
 static int networked = 0; // (an adapter found)
+static lucid_net netState;
 static uint32_t inputVia = 0; // (where what the link is being given came from)
 
 // (P2: the same memory, uncached; P1: cached. A program's memory is written through the cache, as everything else the stub does with it:
@@ -696,7 +698,9 @@ void lucid_stub_main( void ) {
 	scif_init( LUCID_BAUD );
 	newScreen();
 	calibrate();
-	networked = net_start( ms ) == 0;
+	networked = net_start( &netState, ms ) == 0;
+	lucid_network = networked ? &netState : NULL;
+	shown.ready = -1; // (the screen again: an adapter, or none)
 	startLink();
 	loop();
 }
@@ -707,7 +711,8 @@ void lucid_stub_after( int code ) {
 	running = 0;
 	scif_init( LUCID_BAUD );
 	startClock();
-	if ( networked ) net_resume( ms );
+	// (the network as a program's lucid left it; or started again, after a program's own networking had it)
+	if ( networked && net_attach( &netState, ms ) != 0 ) net_start( &netState, ms );
 	ringHead = ringTail = 0;
 	gdbHead = gdbTail = 0;
 	program.state = PROGRAM_EXITED;

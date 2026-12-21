@@ -11,8 +11,8 @@ These pages cover how lucid is put together, and how to use it from a program. T
 * **`lucid serve`**, on the PC, holds the connection to the console: the serial port, or UDP for a Broadband Adapter. It answers the
   console's file requests from its `--root`, keeps the program's log, and offers TCP ports for the `lucid` commands, the program's console
   and GDB.
-* **`liblucid`** is optional, for programs that want more than dcload's calls give. It takes over the serial port while the program runs,
-  without blocking it, and adds screenshots, profiling, memory access, console lines and sockets.
+* **`liblucid`** is optional, for programs that want more than dcload's calls give. It takes over the serial port (or the network adapter)
+  while the program runs, without blocking it, and adds screenshots, profiling, memory access, console lines and sockets.
 * **The link** is the protocol both ends speak: checked frames, delivered once and in order, on numbered channels.
 
 A typical session:

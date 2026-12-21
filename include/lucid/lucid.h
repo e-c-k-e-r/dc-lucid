@@ -1,4 +1,5 @@
-// lucid in a KallistiOS program run by lucid's stub: the serial port with its interrupts, a thread for the link, and dcload's transport, so
+// lucid in a KallistiOS program run by lucid's stub: the serial port with its interrupts (or the stub's network adapter, polled, as the stub
+// left it), a thread for the link, and dcload's transport, so
 // KallistiOS's /pc, console output and GDB stub go over it without blocking the program. Its console's lines, a screenshot of what is
 // displayed, and the PC's requests to stop (to take another program) or reboot, all while it runs. GDB can attach to it running: its
 // stub is installed then if the program has not (and from then on a crash waits for GDB). A profile (`lucid profile`) samples where it
@@ -13,8 +14,9 @@ extern "C" {
 #endif
 
 // from main, early: 0 when the link is up (the PC answers later; nothing waits for it), -1 when the program was not started by lucid's stub
-// (booted from a disc, or under dcload: the port is left as it was), or the stub reaches the PC by network (for now: the program's output,
-// /pc and GDB still go through the stub, as for any program). `name` is what the PC is told
+// (booted from a disc, or under dcload: the port is left as it was), or the stub's network adapter is no longer as it left it (the
+// program's own networking, KallistiOS's, started it: then the program's output, /pc and GDB go through the stub, while it can). `name`
+// is what the PC is told
 int lucid_init( const char* name );
 // whether lucid's stub started the program
 int lucid_present( void );

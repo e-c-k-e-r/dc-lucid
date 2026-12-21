@@ -1,12 +1,14 @@
 // lucid in a KallistiOS program (see lucid/lucid.h). The serial port is the program's now: its receive and transmit interrupts fill and empty
 // rings; a thread owns the link and is the only one that touches it; the program's threads only touch rings and a request slot. dcload's
 // transport is replaced, so KallistiOS's /pc and console output come here: output is queued, a file request waits on a semaphore while the
-// link thread carries it. GDB's packets come from the stub's exception handler with interrupts off: then the link is run there, polled
+// link thread carries it. GDB's packets come from the stub's exception handler with interrupts off: then the link is run there, polled. Or,
+// when the stub reaches the PC by network, the adapter is: the stub's driver state carried on (net.c), polled from the same places
 #include <lucid/core.h>
 #include <lucid/lucid.h>
 #include <lucid/messages.h>
 #include <lucid/pack.h>
 
+#include "net.h"
 #include "scif.h"
 
 #include <arch/arch.h>
@@ -65,6 +67,7 @@ static void ( *exitHandler )( void ) = NULL;
 static volatile int exitAsked = 0, shotAsked = 0, breakAsked = 0, gdbSeen = 0;
 static volatile uint32_t gdbGone = 0; // (how often the debugger went away)
 static volatile uint32_t lastNow = 0;
+static int viaNet = 0; // (the network, not the serial port)
 
 // the port's interrupts: what came into the receive ring, the transmit ring into the FIFO (its interrupt only while there is some)
 static void drainFifo( void ) {
@@ -82,8 +85,15 @@ static void fillFifo( void ) {
 static void onReceiveIrq( irq_t code, irq_context_t* context, void* data ) { drainFifo(); }
 static void onTransmitIrq( irq_t code, irq_context_t* context, void* data ) { fillFifo(); }
 
-// the link's bytes out: into the ring, its interrupt on; a full ring is emptied here (the FIFO polled, what comes meanwhile kept)
+static uint32_t polledMs = 0;
+
+// the link's bytes out: into the ring, its interrupt on; a full ring is emptied here (the FIFO polled, what comes meanwhile kept). On the
+// network: a frame, a datagram
 static void onWrite( void* user, const uint8_t* bytes, size_t size ) {
+	if ( viaNet ) {
+		net_send( bytes, size, polled ? polledMs : lastNow );
+		return;
+	}
 	for ( size_t i = 0; i < size; ++i ) {
 		while ( !ringPush( &tx, bytes[i] ) ) {
 			const irq_mask_t old = irq_disable();
@@ -447,6 +457,8 @@ static int onReceive( void* user, uint8_t channel, uint8_t flags, const uint8_t*
 }
 
 static void onSession( void* user, const lucid_hello* peer ) {
+	// (on the network, the PC is where this HELLO came from)
+	if ( viaNet ) net_adopt();
 	// (the PC started again: a request in flight is gone, and so is a shot)
 	if ( file.state == 2 ) file.state = 1, file.at = 0, file.replyHeadSize = 0, file.got = 0;
 	shot.active = 0;
@@ -630,12 +642,20 @@ static void pump( uint32_t now ) {
 	}
 }
 
+// a datagram from the network: a frame, whole
+static uint32_t datagramNow = 0;
+static void onDatagram( const uint8_t* data, size_t size ) { lucid_link_input( &link_, data, size, datagramNow ); }
+
 // one turn of the link (the link thread's, or GDB's with interrupts off)
 static void service( uint32_t now ) {
 	uint8_t chunk[128];
 	size_t n;
 	busy = 1;
 	while ( ( n = ringRead( &rx, chunk, sizeof( chunk ) ) ) ) lucid_link_input( &link_, chunk, n, now );
+	if ( viaNet ) {
+		datagramNow = now;
+		net_poll( now, onDatagram );
+	}
 	lucid_link_poll( &link_, now );
 	if ( shotAsked && !shot.active ) { shotAsked = 0; startShot(); }
 	pump( now );
@@ -666,7 +686,7 @@ static void* linkThread( void* p ) {
 
 // a millisecond clock for when interrupts are off (GDB has the program stopped): turns of the polled loop, counted against the timer at
 // the start
-static uint32_t turnsPerMs = 1000, polledMs = 0, polledTurns = 0;
+static uint32_t turnsPerMs = 1000, polledTurns = 0;
 static uint32_t polledNow( void ) {
 	if ( ++polledTurns >= turnsPerMs ) { polledTurns = 0; ++polledMs; }
 	return polledMs;
@@ -682,18 +702,24 @@ static int gdbPacket( const uint8_t* in, size_t inSize, uint8_t* out, size_t out
 	if ( busy ) { startLink( polledMs ); busy = 0; }
 	for ( size_t i = 0; i < inSize; ) {
 		if ( ringPush( &gdbOut, in[i] ) ) { ++i; continue; }
-		drainFifo();
+		if ( !viaNet ) drainFifo();
 		service( polledNow() );
 	}
 	size_t n = 0;
 	if ( out && outSize ) {
 		// (until the debugger says something, or goes away: none then)
 		const uint32_t gone = gdbGone;
-		while ( !ringUsed( &gdbIn ) && gdbGone == gone ) { drainFifo(); service( polledNow() ); }
+		while ( !ringUsed( &gdbIn ) && gdbGone == gone ) {
+			if ( !viaNet ) drainFifo();
+			service( polledNow() );
+		}
 		n = ringRead( &gdbIn, out, outSize );
 	} else {
 		// (what was given, sent before the program goes on)
-		while ( ringUsed( &gdbOut ) ) { drainFifo(); service( polledNow() ); }
+		while ( ringUsed( &gdbOut ) ) {
+			if ( !viaNet ) drainFifo();
+			service( polledNow() );
+		}
 	}
 	polled = 0;
 	return (int) n;
@@ -844,7 +870,11 @@ int lucid_init( const char* name ) {
 	if ( !lucid_present() ) return -1;
 	// (the stub on the network: the serial port has no PC on it; the stub keeps the link, and answers dcload's calls for the program. An
 	// older stub's +16 is an instruction, never LUCID_VIA_NET)
-	if ( ( (const volatile uint32_t*) 0x8c004000 )[4] == LUCID_VIA_NET ) return -1;
+	// (the stub on the network: its driver's state carried on, if the adapter is still as it left it; an older stub's +16 is an instruction,
+	// never LUCID_VIA_NET)
+	const volatile uint32_t* header = (const volatile uint32_t*) 0x8c004000;
+	viaNet = header[4] == LUCID_VIA_NET;
+	if ( viaNet && net_attach( (lucid_net*) header[5], (uint32_t) timer_ms_gettime64() ) != 0 ) return -1;
 	strncpy( programName, name ? name : "program", sizeof( programName ) - 1 );
 	sem_init( &fileDone, 0 );
 	// (the polled clock: how often its loop goes round in 10 ms)
@@ -854,6 +884,7 @@ int lucid_init( const char* name ) {
 	turnsPerMs = turns / 10 ? turns / 10 : 1;
 
 	const irq_mask_t old = irq_disable();
+	if ( viaNet ) goto started;
 	scif_start( SCIF_BRR ); // (at the stub's divider: the baud is its disc's)
 	SCIF_FCR = 0x80; // (receive interrupt at 8 bytes, or when what came waits; transmit at 8 left)
 	irq_set_handler( EXC_SCIF_RXI, onReceiveIrq, NULL );
@@ -862,6 +893,7 @@ int lucid_init( const char* name ) {
 	irq_set_handler( EXC_SCIF_TXI, onTransmitIrq, NULL );
 	irq_set_priority( IRQ_SRC_SCIF, 14 );
 	SCIF_SCR = (uint16_t) ( SCIF_SCR | 0x40 | 0x08 ); // (receive and receive-error interrupts)
+started:
 	irq_restore( old );
 
 	startLink( (uint32_t) timer_ms_gettime64() );
@@ -887,6 +919,7 @@ void lucid_shutdown( void ) {
 	if ( thread && thd_get_current() != thread ) thd_join( thread, NULL ); // (ended from the link thread itself: it is going)
 	thread = NULL;
 	dcload_syscall_set( NULL );
+	if ( viaNet ) return; // (the adapter as it is: the stub carries on with it)
 	const irq_mask_t old = irq_disable();
 	SCIF_SCR = (uint16_t) ( SCIF_SCR & ~( 0x80 | 0x40 | 0x08 ) );
 	irq_set_priority( IRQ_SRC_SCIF, IRQ_PRIO_MASKED );

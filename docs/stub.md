@@ -34,8 +34,10 @@ With a Broadband Adapter (HIT-0400), the stub also speaks UDP, without interrupt
   then on the stub sends to wherever that answer came from. So neither end needs the other's address.
 * Frames go out on both serial and the network until a PC answers on one. Then they go only there, until a PC says HELLO on the other.
 * It answers ARP for its own address, and nothing else: no ping, no TCP.
-* A program that starts KallistiOS's own networking (`INIT_NET`) resets the adapter, so the stub loses the network while that program
-  runs, and starts the adapter again when it exits. Ordinary programs leave it alone.
+* A program linked with `liblucid` carries the stub's driver on while it runs (the same ring, address and PC: the header points to its
+  state), and hands it back as it was.
+* A program that starts KallistiOS's own networking (`INIT_NET`) resets the adapter, so the stub and `liblucid` lose the network while that
+  program runs, and the stub starts the adapter again when it exits. Ordinary programs leave it alone.
 
 ### The screen
 
@@ -45,7 +47,7 @@ exited and its code, or why it failed).
 
 ### Memory
 
-* 0x8c004000 to 0x8c00f000: the stub (about 3.5 KB of it free)
+* 0x8c004000 to 0x8c00f000: the stub (about 3.2 KB of it free)
 * 0x8c00f000 to 0x8c010000: its stack
 * from 0x8c010000: the program, whose uploaded image has to end below 0x8cffe000
 * 0x8cffe000 to 0x8d000000: the unpacker's state while an upload comes in, and the program's (its stack) once it runs
@@ -56,8 +58,8 @@ exited and its code, or why it failed).
   (`fs_dcload.c` frees it without clearing its pointer, then frees it again at exit).
 * `GETHOSTINFO` returns -1, and `ASSIGNWRKMEM` 0, even on the network: KallistiOS takes the stub for dcload-serial, and doesn't try to
   speak dcload-ip's own protocol.
-* "LUCD" at 0x8c00400c marks lucid's stub, so `liblucid` only takes over the serial port from it. At 0x8c004010 is how the PC is reached:
-  1 serial, 2 network.
+* "LUCD" at 0x8c00400c marks lucid's stub, so `liblucid` only takes over from it. At 0x8c004010 is how the PC is reached (1 serial,
+  2 network), and at 0x8c004014 the network driver's state, if there's an adapter.
 
 ### The rest
 
@@ -70,5 +72,5 @@ exited and its code, or why it failed).
 * `src/stub/start.S`: the entry point, dcload's header, the cache purge, and the call into the BIOS's font.
 * `src/stub/stub.c`: the loop, uploads, dcload's calls, memory, and the screen's text.
 * `src/stub/screen.c`: lines in the BIOS's font, drawn into the current framebuffer.
-* `src/stub/net.c`: the Broadband Adapter, Ethernet, ARP, IPv4, UDP and DHCP.
+* `src/console/net.c`: the Broadband Adapter, Ethernet, ARP, IPv4, UDP and DHCP; built into both the stub and `liblucid`.
 * `src/stub/stub.ld`, `src/loader/loader.ld`: where each goes in memory.

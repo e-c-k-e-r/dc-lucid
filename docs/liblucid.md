@@ -7,7 +7,8 @@ GDB once it calls `gdb_init()`. But dcload's calls are synchronous: the stub onl
 them, so the program waits on each `printf`, and the PC can't interrupt it. Pushing another program while one of these runs reboots the
 console.
 
-With `liblucid`, the program drives the serial port itself, from interrupts and a thread of its own:
+With `liblucid`, the program drives the serial port itself, from interrupts and a thread of its own, or the stub's Broadband Adapter when
+the PC is on the network (the stub's driver, carried on where the stub left it):
 * output and `/pc` hold the program up less: output is queued, and a file call waits only for its own reply
 * `lucid push` and `lucid exit` ask the program to exit, rather than rebooting the console
 * `lucid shot`, `lucid profile`, `lucid read` and `lucid write` work while it runs
@@ -40,8 +41,7 @@ int main( int argc, char** argv ) {
 
 * `lucid_init( name )` starts the link and returns right away. The PC is told `name`, which `lucid status` shows. It returns -1, and leaves
   the serial port alone, when lucid's stub didn't start the program (booted from its own disc, or run by dcload), so the same build can ship.
-  For now it also returns -1 when the stub reaches the PC over the network: the program then runs as one without `liblucid` would, its
-  output and `/pc` through the stub.
+  On the network, it also returns -1 if the adapter isn't as the stub left it: see below.
 * `lucid_poll()` should be called once a frame or so. It handles the PC's requests that need the program's own thread: for now, the request
   to exit.
 * `lucid_on_exit( handler )` sets what to do when the PC wants the program to stop (`lucid push` of another, or `lucid exit`). The handler
@@ -98,7 +98,7 @@ while ( ( kind = lucid_socket_next( &connection, &port ) ) ) {
 * `lucid_socket_write` returns how many bytes it took (0 when the connection's buffer is full), or -1 once the connection is closed.
   `lucid_socket_close` closes it from the program's side, after what was written.
 * If `lucid serve` restarts, the program's ports are listened on again, and connections open at the time are closed.
-* Throughput is the serial link's: about 67 KB/s each way at 781,250 baud.
+* Throughput is the link's: about 67 KB/s each way over serial at 781,250 baud, several hundred KB/s over the network.
 
 The whole program, an echo: [`samples/socket.c`](../samples/socket.c).
 
@@ -117,8 +117,11 @@ These work as soon as `lucid_init` has returned, with no other code in the progr
 
 ## What it takes
 
-* About 17 KB of code and 68 KB of memory. The first `lucid_listen` allocates 64 KB more, and the first screenshot about 40 KB (to
+* About 21 KB of code and 70 KB of memory. The first `lucid_listen` allocates 64 KB more, and the first screenshot about 40 KB (to
   compress it).
-* The serial port (SCIF) and its interrupts, at priority 14, and a thread one above the default priority.
+* The serial port (SCIF) and its interrupts, at priority 14, or the Broadband Adapter, polled; and a thread one above the default priority.
 * TMU1, while a profile runs.
 * dcload's calls: `liblucid` replaces them with its own (`dcload_syscall_set`), and puts the stub's back at exit.
+
+On the network, `liblucid` and KallistiOS's own networking (`INIT_NET`, or `net_init()`) can't share the adapter yet: starting KallistiOS's
+resets it. A program that does so before `lucid_init` gets -1 from it; one that does so after loses the link until it exits.

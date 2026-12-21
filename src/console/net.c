@@ -1,15 +1,27 @@
-// the stub's network: the Broadband Adapter (HIT-0400: an RTL8139C behind Sega's GAPS PCI bridge), polled, with no interrupts and no DMA.
-// Its receive ring and transmit buffers are the adapter's own memory. Ethernet, ARP (answered), IPv4 and UDP only as far as the link needs,
-// and DHCP: the console's address leased, or built in (LUCID_IP), or link-local while no DHCP server answers. The start-up sequence is
-// KallistiOS's (hardware/network/broadband_adapter.c)
+// the console's network: the Broadband Adapter (HIT-0400: an RTL8139C behind Sega's GAPS PCI bridge), polled, with no interrupts and no
+// DMA. Its receive ring and transmit buffers are the adapter's own memory. Ethernet, ARP (answered), IPv4 and UDP only as far as the link
+// needs, and DHCP: the console's address leased, or built in (LUCID_IP), or link-local while no DHCP server answers. The start-up sequence
+// is KallistiOS's (hardware/network/broadband_adapter.c). Built twice: into the stub, and into a program's lucid (LUCID_NET_KOS), which
+// carries on with the stub's state
 #include "net.h"
 
 #include <lucid/core.h>
 
 #include <string.h>
 
-// --- the G2 bus: its FIFOs empty before each access, and DMA on it (a program's sound) suspended while the stub uses it
+// --- the G2 bus: its FIFOs empty before each access, and DMA on it (a program's sound) suspended while it is used. In a program, as
+// KallistiOS has it: each access with interrupts off too
 
+#ifdef LUCID_NET_KOS
+#include <dc/g2bus.h>
+#define r8( a ) g2_read_8( a )
+#define r16( a ) g2_read_16( a )
+#define r32( a ) g2_read_32( a )
+#define w8( a, v ) g2_write_8( a, v )
+#define w16( a, v ) g2_write_16( a, v )
+#define w32( a, v ) g2_write_32( a, v )
+#define suspendDma( on ) ( (void) ( on ) )
+#else
 #define G2_FIFO ( *(volatile uint32_t*) 0xA05F688Cu )
 #define G2_SUSPEND( channel ) ( *(volatile uint32_t*) ( 0xA05F781Cu + 0x20u * ( channel ) ) )
 static inline void g2Wait( void ) {
@@ -24,6 +36,7 @@ static void w32( uint32_t a, uint32_t v ) { g2Wait(); *(volatile uint32_t*) a = 
 static void suspendDma( uint32_t on ) {
 	for ( int i = 0; i < 3; ++i ) G2_SUSPEND( i ) = on;
 }
+#endif
 
 // --- the bridge and the chip
 
@@ -45,10 +58,8 @@ enum { CMD_RESET = 0x10, CMD_RX = 0x08, CMD_TX = 0x04, CMD_RX_EMPTY = 0x01 };
 // (16 KB ring, no wrap, DMA bursts of 1 KB; frames to the console's address and broadcasts)
 #define RX_CONFIG ( ( 1u << 11 ) | ( 6u << 8 ) | 0x80u | 0x02u | 0x08u )
 
-static uint8_t mac[6];
-static uint16_t curRx;
-static uint8_t curTx;
-static int up = 0;
+// (the state: the stub's, wherever it is running)
+static lucid_net* S = NULL;
 
 static int waitFor( uint32_t address, uint32_t mask, uint32_t value ) {
 	for ( int i = 0; i < 100000; ++i )
@@ -61,6 +72,12 @@ static int detect( void ) {
 	for ( int i = 0; i < 16; ++i )
 		if ( r8( GAPS + 0x1400u + (uint32_t) i ) != (uint8_t) id[i] ) return 0;
 	return 1;
+}
+
+// the chip as this driver left it: its ring, its receiver as set (bit 6 reads as the EEPROM's type, whatever was written), and its interrupts
+// off (KallistiOS's driver turns them on)
+static int ours( void ) {
+	return r16( NIC( INTRMASK ) ) == 0 && r32( NIC( RXBUF ) ) == RTL_MEM && ( r32( NIC( RXCONFIG ) ) & 0xFFBFu ) == RX_CONFIG;
 }
 
 static int startBridge( void ) {
@@ -103,11 +120,12 @@ static int resetChip( void ) {
 static int startChip( void ) {
 	if ( startBridge() != 0 ) return -1;
 	const uint32_t a = r32( NIC( IDR0 ) ), b = r32( NIC( IDR0 + 4 ) );
-	for ( int i = 0; i < 6; ++i ) mac[i] = (uint8_t) ( ( i < 4 ? a : b ) >> ( 8 * ( i & 3 ) ) );
+	for ( int i = 0; i < 6; ++i ) S->mac[i] = (uint8_t) ( ( i < 4 ? a : b ) >> ( 8 * ( i & 3 ) ) );
 	if ( resetChip() != 0 ) return -1;
 	w32( NIC( RXBUF ), RTL_MEM );
 	for ( uint32_t i = 0; i < 4; ++i ) w32( NIC( TXADDR0 + 4 * i ), RTL_MEM + TX_AT + i * TX_LEN );
 	if ( resetChip() != 0 ) return -1;
+	w32( NIC( RXBUF ), RTL_MEM ); // (again: a reset may clear it, as Flycast's chip does)
 	// (KallistiOS's dance: receive, then transmit, alone; then the multicast filter written and read back before both are on)
 	w8( NIC( CHIPCMD ), CMD_RX );
 	if ( r8( NIC( CHIPCMD ) ) == CMD_RX ) {
@@ -133,15 +151,15 @@ static int startChip( void ) {
 	w32( NIC( RXMISSED ), 0 );
 	w8( NIC( CHIPCMD ), CMD_RX | CMD_TX );
 	w16( NIC( BMCR ), 0x8000 | 0x1000 | 0x0200 ); // (the PHY reset, auto-negotiating)
-	curRx = 0;
-	curTx = 0;
+	S->curRx = 0;
+	S->curTx = 0;
 	return 0;
 }
 
 // (after an overflow, or a frame that makes no sense: the ring from nothing)
 static void restartReceive( void ) {
 	w16( NIC( RXBUFTAIL ), (uint16_t) ( r16( NIC( RXBUFHEAD ) ) - 16 ) );
-	curRx = 0;
+	S->curRx = 0;
 	w8( NIC( CHIPCMD ), CMD_TX );
 	w32( NIC( RXCONFIG ), RX_CONFIG );
 	for ( int i = 0; i < 1000 && !( r8( NIC( CHIPCMD ) ) & CMD_RX ); ++i ) w8( NIC( CHIPCMD ), CMD_TX | CMD_RX );
@@ -152,9 +170,9 @@ static void restartReceive( void ) {
 // a frame of two parts (headers, then a payload), packed into the next transmit buffer a word at a time, and sent; dropped if the buffer is
 // still the chip's after a while (the link sends it again)
 static void transmit( const uint8_t* a, size_t an, const uint8_t* b, size_t bn ) {
-	const uint32_t status = NIC( TXSTATUS0 + 4u * curTx );
+	const uint32_t status = NIC( TXSTATUS0 + 4u * S->curTx );
 	if ( !waitFor( status, 0x2000, 0x2000 ) ) return;
-	const uint32_t to = MEM( TX_AT + curTx * TX_LEN );
+	const uint32_t to = MEM( TX_AT + S->curTx * TX_LEN );
 	size_t total = an + bn;
 	if ( total < 60 ) total = 60;
 	uint32_t word = 0;
@@ -167,7 +185,7 @@ static void transmit( const uint8_t* a, size_t an, const uint8_t* b, size_t bn )
 		}
 	}
 	w32( status, (uint32_t) total );
-	curTx = (uint8_t) ( ( curTx + 1 ) & 3 );
+	S->curTx = (uint8_t) ( ( S->curTx + 1 ) & 3 );
 }
 
 // --- Ethernet, ARP, IPv4, UDP
@@ -178,18 +196,18 @@ static uint8_t* put16( uint8_t* p, uint32_t v ) { p[0] = (uint8_t) ( v >> 8 ); p
 static uint8_t* put32( uint8_t* p, uint32_t v ) { return put16( put16( p, v >> 16 ), v ); }
 
 static const uint8_t everyone[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
 // (the PC follows the console to another address: it takes the console to be wherever its frames come from)
-static uint32_t address = 0, mask = 0;
 static void setAddress( uint32_t a, uint32_t m ) {
-	address = a;
-	mask = m;
+	S->address = a;
+	S->mask = m;
 }
 
 // a UDP datagram (its IPv4 checksum made; none of UDP's, which IPv4 allows: the link checks its frames)
 static void sendUdp( const uint8_t* to, uint32_t toIp, uint32_t fromIp, uint16_t fromPort, uint16_t toPort, const uint8_t* data, size_t size ) {
 	uint8_t h[42];
 	memcpy( h, to, 6 );
-	memcpy( h + 6, mac, 6 );
+	memcpy( h + 6, S->mac, 6 );
 	put16( h + 12, 0x0800 );
 	uint8_t* ip = h + 14;
 	put16( ip, 0x4500 );
@@ -217,51 +235,50 @@ static void sendUdp( const uint8_t* to, uint32_t toIp, uint32_t fromIp, uint16_t
 #endif
 
 enum { DHCP_OFF, DHCP_DISCOVER, DHCP_REQUEST, DHCP_BOUND };
-static struct { uint8_t state; uint32_t xid, server, offered, retryAt, renewAt, startedAt; } dhcp;
 
 static void dhcpSend( uint8_t type, uint32_t now ) {
 	uint8_t p[300];
-	const int renewing = dhcp.state == DHCP_BOUND;
+	const int renewing = S->dhcp.state == DHCP_BOUND;
 	memset( p, 0, 240 );
 	put32( p, 0x01010600 ); // (a request, from Ethernet: 6 bytes of address)
-	put32( p + 4, dhcp.xid );
+	put32( p + 4, S->dhcp.xid );
 	put16( p + 10, 0x8000 ); // (answer by broadcast: there is no address to answer to yet)
-	if ( renewing ) put32( p + 12, address );
-	memcpy( p + 28, mac, 6 );
+	if ( renewing ) put32( p + 12, S->address );
+	memcpy( p + 28, S->mac, 6 );
 	uint8_t* o = put32( p + 236, 0x63825363 );
 	*o++ = 53, *o++ = 1, *o++ = type;
 	if ( type == 3 && !renewing ) {
-		*o++ = 50, *o++ = 4, o = put32( o, dhcp.offered );
-		*o++ = 54, *o++ = 4, o = put32( o, dhcp.server );
+		*o++ = 50, *o++ = 4, o = put32( o, S->dhcp.offered );
+		*o++ = 54, *o++ = 4, o = put32( o, S->dhcp.server );
 	}
 	*o++ = 55, *o++ = 1, *o++ = 1; // (the subnet's mask wanted)
 	*o++ = 255;
-	sendUdp( everyone, 0xFFFFFFFFu, renewing ? address : 0, 68, 67, p, (size_t) ( o - p ) );
-	dhcp.retryAt = now + 2000;
+	sendUdp( everyone, 0xFFFFFFFFu, renewing ? S->address : 0, 68, 67, p, (size_t) ( o - p ) );
+	S->dhcp.retryAt = now + 2000;
 }
 
 static void dhcpStart( uint32_t now ) {
-	dhcp.xid = now ^ get32( mac + 2 );
-	dhcp.state = DHCP_DISCOVER;
+	S->dhcp.xid = now ^ get32( S->mac + 2 );
+	S->dhcp.state = DHCP_DISCOVER;
 	dhcpSend( 1, now );
 }
 
 static void dhcpPoll( uint32_t now ) {
-	if ( dhcp.state == DHCP_OFF ) return;
-	if ( dhcp.state == DHCP_BOUND ) {
-		if ( (int32_t) ( now - dhcp.renewAt ) >= 0 ) {
+	if ( S->dhcp.state == DHCP_OFF ) return;
+	if ( S->dhcp.state == DHCP_BOUND ) {
+		if ( (int32_t) ( now - S->dhcp.renewAt ) >= 0 ) {
 			dhcpSend( 3, now );
-			dhcp.renewAt = now + 60000;
+			S->dhcp.renewAt = now + 60000;
 		}
 		return;
 	}
-	if ( (int32_t) ( now - dhcp.retryAt ) >= 0 ) dhcpSend( dhcp.state == DHCP_DISCOVER ? 1 : 3, now );
+	if ( (int32_t) ( now - S->dhcp.retryAt ) >= 0 ) dhcpSend( S->dhcp.state == DHCP_DISCOVER ? 1 : 3, now );
 	// (link-local meanwhile: 169.254.1.0 to 169.254.254.255, from the adapter's address)
-	if ( !address && now - dhcp.startedAt >= 10000 ) setAddress( 0xA9FE0000u | ( 1u + mac[4] % 254u ) << 8 | mac[5], 0xFFFF0000u );
+	if ( !S->address && now - S->dhcp.startedAt >= 10000 ) setAddress( 0xA9FE0000u | ( 1u + S->mac[4] % 254u ) << 8 | S->mac[5], 0xFFFF0000u );
 }
 
 static void dhcpInput( const uint8_t* p, size_t size, uint32_t now ) {
-	if ( size < 240 || p[0] != 2 || get32( p + 4 ) != dhcp.xid || memcmp( p + 28, mac, 6 ) != 0 || get32( p + 236 ) != 0x63825363 ) return;
+	if ( size < 240 || p[0] != 2 || get32( p + 4 ) != S->dhcp.xid || memcmp( p + 28, S->mac, 6 ) != 0 || get32( p + 236 ) != 0x63825363 ) return;
 	uint8_t type = 0;
 	uint32_t server = 0, m = 0, lease = 3600;
 	for ( size_t at = 240; at + 1 < size && p[at] != 255; ) {
@@ -275,15 +292,15 @@ static void dhcpInput( const uint8_t* p, size_t size, uint32_t now ) {
 		else if ( code == 51 && n >= 4 ) lease = get32( v );
 		at += 2 + n;
 	}
-	if ( type == 2 && dhcp.state == DHCP_DISCOVER ) { // OFFER
-		dhcp.offered = get32( p + 16 );
-		dhcp.server = server;
-		dhcp.state = DHCP_REQUEST;
+	if ( type == 2 && S->dhcp.state == DHCP_DISCOVER ) { // OFFER
+		S->dhcp.offered = get32( p + 16 );
+		S->dhcp.server = server;
+		S->dhcp.state = DHCP_REQUEST;
 		dhcpSend( 3, now );
-	} else if ( type == 5 && dhcp.state >= DHCP_REQUEST ) { // ACK
+	} else if ( type == 5 && S->dhcp.state >= DHCP_REQUEST ) { // ACK
 		setAddress( get32( p + 16 ), m ? m : 0xFFFFFF00u );
-		dhcp.state = DHCP_BOUND;
-		dhcp.renewAt = now + ( lease > 0x3FFFFFu ? 0x3FFFFFu : lease ) * 500u;
+		S->dhcp.state = DHCP_BOUND;
+		S->dhcp.renewAt = now + ( lease > 0x3FFFFFu ? 0x3FFFFFu : lease ) * 500u;
 	} else if ( type == 6 ) dhcpStart( now ); // (NAK: from the start)
 }
 
@@ -291,20 +308,18 @@ static void dhcpInput( const uint8_t* p, size_t size, uint32_t now ) {
 
 static uint32_t packet[1536 / 4];
 // (where the datagram being handed on came from)
-static struct { uint8_t mac[6]; uint32_t ip; uint16_t port; } from, pc;
-static int pcKnown = 0;
-static uint32_t broadcastAt = 0;
+static struct { uint8_t mac[6]; uint16_t port; uint32_t ip; } from;
 
 static void onArp( const uint8_t* p, size_t size ) {
 	// (a request for the console's address: answered)
-	if ( size < 42 || get16( p + 14 ) != 1 || get16( p + 16 ) != 0x0800 || get16( p + 20 ) != 1 || !address || get32( p + 38 ) != address ) return;
+	if ( size < 42 || get16( p + 14 ) != 1 || get16( p + 16 ) != 0x0800 || get16( p + 20 ) != 1 || !S->address || get32( p + 38 ) != S->address ) return;
 	uint8_t r[42];
 	memcpy( r, p + 6, 6 );
-	memcpy( r + 6, mac, 6 );
+	memcpy( r + 6, S->mac, 6 );
 	put32( put32( r + 12, 0x08060001 ), 0x08000604 );
 	put16( r + 20, 2 );
-	memcpy( r + 22, mac, 6 );
-	put32( r + 28, address );
+	memcpy( r + 22, S->mac, 6 );
+	put32( r + 28, S->address );
 	memcpy( r + 32, p + 22, 10 ); // (the asker's hardware and protocol addresses)
 	transmit( r, sizeof( r ), NULL, 0 );
 }
@@ -314,13 +329,13 @@ static void onIp( const uint8_t* p, size_t size, uint32_t now, void ( *datagram 
 	if ( size < 14 + 28 || ( ip[0] >> 4 ) != 4 || ip[9] != 17 || ( get16( ip + 6 ) & 0x3FFF ) ) return; // (IPv4, UDP, not fragmented)
 	const size_t header = (size_t) ( ip[0] & 15 ) * 4, total = get16( ip + 2 );
 	if ( header < 20 || total < header + 8 || 14 + total > size ) return;
-	const uint32_t to = get32( ip + 16 );
+	const uint32_t to = get32( ip + 16 ), address = S->address, mask = S->mask;
 	const int forUs = to == 0xFFFFFFFFu || ( address && ( to == address || ( mask && ( to & mask ) == ( address & mask ) && ( to | mask ) == 0xFFFFFFFFu ) ) );
 	const uint8_t* udp = ip + header;
 	const uint16_t toPort = get16( udp + 2 );
 	const size_t length = get16( udp + 4 );
 	if ( length < 8 || header + length > total ) return;
-	if ( toPort == 68 && dhcp.state != DHCP_OFF ) dhcpInput( udp + 8, length - 8, now ); // (to the address being offered, perhaps)
+	if ( toPort == 68 && S->dhcp.state != DHCP_OFF ) dhcpInput( udp + 8, length - 8, now ); // (to the address being offered, perhaps)
 	else if ( forUs && toPort == LUCID_UDP_CONSOLE ) {
 		memcpy( from.mac, p + 6, 6 );
 		from.ip = get32( ip + 12 );
@@ -329,39 +344,64 @@ static void onIp( const uint8_t* p, size_t size, uint32_t now, void ( *datagram 
 	}
 }
 
-// --- the stub's
+// --- its users'
 
-int net_start( uint32_t now ) {
+int net_start( lucid_net* net, uint32_t now ) {
+	S = net;
 	suspendDma( 1 );
 	const int found = detect() && startChip() == 0;
 	suspendDma( 0 );
-	if ( !found ) return -1;
-	up = 1;
-	if ( BUILT_IN ) setAddress( BUILT_IN, 0xFFFFFF00u );
-	else {
-		dhcp.startedAt = now;
-		dhcpStart( now );
+	if ( !found ) {
+		S = NULL;
+		return -1;
 	}
+	if ( net->magic != LUCID_NET_MAGIC ) {
+		// (the first time: an address to get; after another driver had the adapter, the one there is kept)
+		const uint8_t mac[6] = { net->mac[0], net->mac[1], net->mac[2], net->mac[3], net->mac[4], net->mac[5] };
+		memset( net, 0, sizeof( *net ) );
+		memcpy( net->mac, mac, 6 );
+		net->magic = LUCID_NET_MAGIC;
+		if ( BUILT_IN ) setAddress( BUILT_IN, 0xFFFFFF00u );
+		else {
+			net->dhcp.startedAt = now;
+			dhcpStart( now );
+		}
+	}
+	net->clock = now;
 	return 0;
 }
 
-void net_resume( uint32_t now ) {
-	if ( !up ) return;
-	// (a program that started the adapter itself has its own ring there, and its own settings)
+int net_attach( lucid_net* net, uint32_t now ) {
+	if ( !net || net->magic != LUCID_NET_MAGIC ) return -1;
 	suspendDma( 1 );
-	if ( r32( NIC( RXBUF ) ) != RTL_MEM || r32( NIC( RXCONFIG ) ) != RX_CONFIG || r16( NIC( INTRMASK ) ) != 0 ) startChip();
+	const int mine = ours();
 	suspendDma( 0 );
-	(void) now;
+	if ( !mine ) return -1;
+	// (its times, from the last owner's clock to this one's)
+	const uint32_t by = now - net->clock;
+	net->broadcastAt += by;
+	net->dhcp.retryAt += by;
+	net->dhcp.renewAt += by;
+	net->dhcp.startedAt += by;
+	net->clock = now;
+	S = net;
+	return 0;
 }
 
 void net_poll( uint32_t now, void ( *datagram )( const uint8_t* data, size_t size ) ) {
-	if ( !up ) return;
+	if ( !S ) return;
+	S->clock = now;
 	suspendDma( 1 );
+	if ( !ours() ) { // (another driver took it: let go, until it is started again)
+		suspendDma( 0 );
+		S = NULL;
+		return;
+	}
 	const uint16_t status = r16( NIC( INTRSTATUS ) );
 	if ( status ) w16( NIC( INTRSTATUS ), status );
 	if ( status & ( 0x10 | 0x40 ) ) restartReceive(); // (the ring, or the FIFO, overflowed: what was in it is lost; the link sends it again)
 	for ( int frames = 0; frames < 8 && !( r8( NIC( CHIPCMD ) ) & CMD_RX_EMPTY ); ++frames ) {
-		const uint32_t at = curRx % RX_LEN, head = r32( MEM( at ) ), size = head >> 16;
+		const uint32_t at = S->curRx % RX_LEN, head = r32( MEM( at ) ), size = head >> 16;
 		if ( size == 0xFFF0 ) break; // (still coming in)
 		if ( !( head & 1 ) || size < 4 + 14 || size > 1518 ) {
 			restartReceive();
@@ -369,13 +409,14 @@ void net_poll( uint32_t now, void ( *datagram )( const uint8_t* data, size_t siz
 		}
 		const size_t length = size - 4;
 		for ( uint32_t i = 0; i < ( length + 3 ) / 4; ++i ) packet[i] = r32( MEM( at + 4 + 4 * i ) );
-		curRx = (uint16_t) ( ( curRx + size + 4 + 3 ) & ~3u );
-		w16( NIC( RXBUFTAIL ), (uint16_t) ( ( curRx - 16 ) & ( RX_LEN - 1 ) ) );
+		S->curRx = (uint16_t) ( ( S->curRx + size + 4 + 3 ) & ~3u );
+		w16( NIC( RXBUFTAIL ), (uint16_t) ( ( S->curRx - 16 ) & ( RX_LEN - 1 ) ) );
 		const uint8_t* p = (const uint8_t*) packet;
 		const uint16_t type = get16( p + 12 );
 		suspendDma( 0 ); // (the link may take a while with what it is handed)
 		if ( type == 0x0806 ) onArp( p, length );
 		else if ( type == 0x0800 ) onIp( p, length, now, datagram );
+		if ( !S ) return;
 		suspendDma( 1 );
 	}
 	dhcpPoll( now );
@@ -383,18 +424,21 @@ void net_poll( uint32_t now, void ( *datagram )( const uint8_t* data, size_t siz
 }
 
 void net_send( const uint8_t* data, size_t size, uint32_t now ) {
-	if ( !up || !address ) return;
-	if ( !pcKnown && now - broadcastAt < 1000 ) return;
-	broadcastAt = now;
+	if ( !S || !S->address ) return;
+	if ( !S->pcKnown && now - S->broadcastAt < 1000 ) return;
+	S->broadcastAt = now;
 	suspendDma( 1 );
-	if ( pcKnown ) sendUdp( pc.mac, pc.ip, address, LUCID_UDP_CONSOLE, pc.port, data, size );
-	else sendUdp( everyone, 0xFFFFFFFFu, address, LUCID_UDP_CONSOLE, LUCID_UDP_PC, data, size );
+	if ( S->pcKnown ) sendUdp( S->pc.mac, S->pc.ip, S->address, LUCID_UDP_CONSOLE, S->pc.port, data, size );
+	else sendUdp( everyone, 0xFFFFFFFFu, S->address, LUCID_UDP_CONSOLE, LUCID_UDP_PC, data, size );
 	suspendDma( 0 );
 }
 
 void net_adopt( void ) {
-	pc = from;
-	pcKnown = 1;
+	if ( !S ) return;
+	memcpy( S->pc.mac, from.mac, 6 );
+	S->pc.port = from.port;
+	S->pc.ip = from.ip;
+	S->pcKnown = 1;
 }
 
-uint32_t net_address( void ) { return address; }
+uint32_t net_address( void ) { return S ? S->address : 0; }
